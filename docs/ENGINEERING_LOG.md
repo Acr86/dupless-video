@@ -11,6 +11,39 @@ Newest on top. Append-only in spirit. Deep rationale for the design invariants l
 
 ## Entries
 
+### Code-review sweep (0.1.8): same file under two mounts, KEEP on the ad copy, lost ★, Pass-2 crash/ledger
+- **Found by:** a full `/code-review` of `src/`; 4 of 10 confirmed by reading the code, the rest by a
+  failing test first. All contract bugs except the Recycle Bin extension (user chose option B).
+- **Same physical file under two paths** (M:\x and \\nas\share\x, or a hard link): identical hash+size
+  -> T0 CERTAIN "duplicate of itself", offering to delete the only copy (permanently, on a NAS). Fix:
+  `util.same_physical_file` ((st_dev, st_ino); measured identical across M:\ vs UNC on SMB; st_ino==0 ->
+  treated distinct). Checked only for byte-identical pairs (no extra NAS stats): match()/_pass2_pair
+  decide DIFFERENT (dropping a stale T0 row), exact_scan counts the file once, record_from_donor
+  relocates instead of cloning.
+- **Sequential Pass-2 aligned in (query, candidate) order** while save_match swaps to canonical and
+  only negates ad_offset_s -> ad_dir/superset_dir pointed at the WRONG file (KEEP to the ad copy) and
+  the verdict could depend on which file was the query (§0). Fix: match() aligns/decides in canonical
+  order like the parallel worker; `_persist_match` saves canonical (no swap). It also now deletes a
+  stale row when a pair re-decides DIFFERENT (was parallel-only).
+- **Lost manual ★ / O(all clusters) per watcher ingest:** ingest_new and full_scan rebuilt with no
+  reuse map. Fix: `_reuse_untouched(snapshot, changed)` — untouched groups keep their KEEP; groups with
+  a re-analyzed member re-rank. exact_scan keeps an unchanged group's KEEP too.
+- **Pass-2 resilience/ledger:** a worker exception (truncated .npy, BrokenProcessPool) aborted the scan
+  and re-crashed every run; an unloadable pair or one with an endpoint briefly gone was LEDGERED, so the
+  duplicate never came back. Fix: `_UNVERIFIED` result + `persistable` predicate -> neither persisted,
+  stale-deleted nor ledgered; failures counted and reported (§2).
+- **relocate_path left feedback non-canonical** -> 'not a duplicate' vetoes silently lapsed. Fix: swap
+  rows back to a_path <= b_path. **record_from_donor used a bare exists()** -> an unplugged drive read
+  as "moved". Fix: `_donor_gone` = fail-safe volume guard (+ other-OS path form = gone).
+- **Recycle Bin bypass beyond network drives:** removable drives, bin disabled (NukeOnDelete), and files
+  larger than the volume's MaxCapacity (C: ~49 GB here) are deleted permanently too.
+  `actions.permanent_delete_reason` (registry BitBucket\Volume\{GUID}) drives the same red warning +
+  "I understand" gate, now tagged with the reason.
+- **Deferred (a fork, needs measuring):** calibrate._align_pair aligns by frame index while production
+  Pass-2 uses the frame_times grid -> recalibration sweeps signals the scan never produces.
+- **Tests:** 15 new (test_pipeline, test_fullscan, test_store, test_watch, test_delete_prune, test_ui).
+- **Scope:** fixed 2026-10-30 (0.1.8).
+
 ### Delete fails with "[Errno 2] ... '\\?\M:\...'" (looks like a wrong path) — and NAS deletes were PERMANENT
 - **Symptom:** deleting from the Duplicates tab errors with a path like `'\\\\?\\M:\\Adult\\...'`; the
   user read it as "it's looking in another path / a weird mapping". DB on a mapped NAS drive (`M:` →

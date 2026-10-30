@@ -49,6 +49,34 @@ def _ctx(targets, store, th, embedder=None) -> watch.WatchContext:
     return watch.WatchContext(str(targets), store, embedder or _DummyEmbedder(), th)
 
 
+def test_ingest_reuses_ranking_of_untouched_clusters(tmp_path, monkeypatch):
+    """A watcher ingest must NOT re-rank every cluster in the library (O(all clusters) per dropped file)
+    nor reset a manual '★ Set as master': groups that don't contain a just-ingested file are rebuilt
+    from the persisted ranking; only groups touching the new file re-rank."""
+    th = load_thresholds()
+    s = FingerprintStore(tmp_path / "w.sqlite")
+    s.save_cluster(7, "/a.mkv", is_keep=False); s.save_cluster(7, "/b.mkv", is_keep=True)  # manual ★ on b
+    s.save_cluster(9, "/c.mkv", is_keep=True); s.save_cluster(9, "/new.mkv", is_keep=False)
+    seen: dict = {}
+
+    def spy(store, th, reuse=None, progress=False):
+        seen["reuse"] = reuse
+        return []
+    monkeypatch.setattr(watch, "analyze_file", lambda *a, **k: None)
+    monkeypatch.setattr(watch, "_pass2", lambda *a, **k: ([], []))
+    monkeypatch.setattr(watch, "_apply_name_grouping", lambda *a, **k: None)
+    monkeypatch.setattr(watch, "_rebuild_clusters", spy)
+
+    class _Sched:
+        def next_chunk(self, *a, **k):
+            return ["/new.mkv"]
+    watch.ingest_new(_ctx(tmp_path, s, th), watch.WatchTuning(), scheduler=_Sched())
+    reuse = seen["reuse"]
+    assert reuse[frozenset({"/a.mkv", "/b.mkv"})][0] == "/b.mkv"   # untouched -> manual ★ kept
+    assert frozenset({"/c.mkv", "/new.mkv"}) not in reuse          # touches the new file -> re-rank
+    s.close()
+
+
 def test_pending_files_new_changed_skips_fresh_and_midcopy(tmp_path):
     th = load_thresholds()
     fv = feature_version(_DummyEmbedder(), False,

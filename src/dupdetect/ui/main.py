@@ -1162,37 +1162,40 @@ def _mbox(parent, title: str, text: str, buttons=QMessageBox.Ok, default=QMessag
 
 
 class _ConfirmDelete(QDialog):
-    """Confirmation dialog: lists what will be deleted + total. Local files go to the system Trash
-    (Recycle Bin) — recoverable. Windows has NO Recycle Bin on a network drive, so files there are
-    deleted PERMANENTLY: the dialog says so, marks them, and keeps OK disabled until the user ticks an
-    explicit acknowledgement (a dedupe tool must not be a one-click way to lose a file). `_ack` is
-    None when nothing is on a network drive (plain confirm, no extra step)."""
+    """Confirmation dialog: lists what will be deleted + total. Files normally go to the system Trash
+    (Recycle Bin) — recoverable. Where Windows bypasses the Recycle Bin (network or removable drive,
+    bin disabled on that drive, file larger than the bin) the deletion is PERMANENT: the dialog says
+    so, tags each such file with its reason, and keeps OK disabled until the user ticks an explicit
+    acknowledgement (a dedupe tool must not be a one-click way to lose a file). `_ack` is None when
+    every file goes to the Recycle Bin (plain confirm, no extra step)."""
     def __init__(self, parent, files: list[tuple[str, int]]):
         super().__init__(parent)
         self.setWindowTitle("Confirm deletion")
         self.resize(720, 420)
         total = sum(s for _, s in files)
-        net = {p for p, _ in files if actions.is_network_path(p)}
+        why = {p: r for p, s in files if (r := actions.permanent_delete_reason(p, s))}
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel(f"Delete {len(files)} file(s) · {_gb(total)}?  The KEEP ★ are NOT touched."
-                             + ("" if len(net) == len(files)
-                                else "  Local files go to the Recycle Bin (restorable).")))
+                             + ("" if len(why) == len(files)
+                                else "  The others go to the Recycle Bin (restorable).")))
         self._ack = None
-        if net:
-            warn = QLabel(f"⚠ {len(net)} file(s) are on a NETWORK drive. Windows has no Recycle Bin "
-                          "there: they will be PERMANENTLY deleted and cannot be restored.")
+        if why:
+            warn = QLabel(f"⚠ {len(why)} file(s) can't go to the Recycle Bin (network or removable "
+                          "drive, Recycle Bin off, or file too large for it): they will be PERMANENTLY "
+                          "deleted and cannot be restored.")
             warn.setWordWrap(True)
             warn.setStyleSheet("color: #c62828; font-weight: bold;")
             lay.addWidget(warn)
         lst = QListWidget()
         for path, size in files:
-            lst.addItem(f"{_gb(size):>9}   {'[PERMANENT] ' if path in net else ''}{path}")
+            tag = f"[PERMANENT — {why[path]}] " if path in why else ""
+            lst.addItem(f"{_gb(size):>9}   {tag}{path}")
         lay.addWidget(lst)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         ok = bb.button(QDialogButtonBox.Ok)
-        if net:
-            self._ack = QCheckBox(f"I understand: {len(net)} network file(s) will be permanently deleted")
-            ok.setText(f"Delete {len(files)} ({len(net)} PERMANENTLY)")
+        if why:
+            self._ack = QCheckBox(f"I understand: {len(why)} file(s) will be permanently deleted")
+            ok.setText(f"Delete {len(files)} ({len(why)} PERMANENTLY)")
             ok.setEnabled(False)
             self._ack.toggled.connect(ok.setEnabled)
             lay.addWidget(self._ack)

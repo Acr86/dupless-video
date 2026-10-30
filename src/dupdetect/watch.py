@@ -30,6 +30,7 @@ from dupdetect.pipeline.fullscan import (
     _apply_name_grouping,
     _pass2,
     _rebuild_clusters,
+    _reuse_untouched,
     _snapshot_clusters,
     collect_videos,
 )
@@ -342,9 +343,12 @@ def ingest_new(ctx: WatchContext, tuning: WatchTuning, *, scheduler: _IngestSche
     wo, wv = store.all_window_vecs()
     index = CoarseIndex(dim=gv.shape[1] if gv.size else th.raw["embeddings"]["dim"])
     index.build(ap, gv, window_owners=wo, window_vecs=wv)
+    prior = _snapshot_clusters(store)              # untouched groups keep their KEEP (incl. a manual ★)
     _pass2(done, store, index, th, False)
     _apply_name_grouping(store, th)
-    clusters = _rebuild_clusters(store, th)
+    # Re-rank ONLY groups touching a just-ingested file: re-ranking the whole library on every dropped
+    # file was O(all clusters) of metadata/coverage work AND reset every manual ★ to the automatic KEEP.
+    clusters = _rebuild_clusters(store, th, reuse=_reuse_untouched(prior, done))
     res.dup_clusters = _affected_dup_clusters(done, clusters)
     if on_duplicate and res.dup_clusters:
         on_duplicate(res.dup_clusters)

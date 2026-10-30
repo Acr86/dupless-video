@@ -125,13 +125,35 @@ def test_is_network_path(monkeypatch):
     assert not actions.is_network_path(r"\\?\L:\Media\a.mp4")       # long-path LOCAL form, not UNC
 
 
-def test_delete_files_audits_network_deletion_as_permanent(tmp_path, monkeypatch):
-    """The audit row must tell the truth: a network delete is PERMANENT, not 'trash'."""
+def test_permanent_delete_reason(monkeypatch):
+    """Windows skips the Recycle Bin — deleting PERMANENTLY and silently — on network drives, on
+    REMOVABLE drives (USB stick / SD card), on a drive whose Recycle Bin is disabled, and for a file
+    LARGER than the drive's Recycle Bin. Each must be named so the dialog can warn; a normal local
+    file returns None (plain Recycle Bin confirm)."""
+    from dupdetect.ui import actions
+
+    gb = 1 << 30
+    types = {"M:\\": 4, "U:\\": 2, "C:\\": 3, "N:\\": 3}
+    caps = {"C:\\": 48 * gb, "N:\\": 0}                    # N: has its Recycle Bin turned off
+    monkeypatch.setattr(actions.sys, "platform", "win32")
+    monkeypatch.setattr(actions, "_drive_type", lambda root: types[root.upper()])
+    monkeypatch.setattr(actions, "_recycle_bin_capacity", lambda root: caps.get(root.upper()))
+    assert "network" in actions.permanent_delete_reason(r"M:\a.mkv", 1)
+    assert "removable" in actions.permanent_delete_reason(r"U:\a.mkv", 1)
+    assert "disabled" in actions.permanent_delete_reason(r"N:\a.mkv", 1)
+    assert "larger" in actions.permanent_delete_reason(r"C:\a.mkv", 60 * gb)
+    assert actions.permanent_delete_reason(r"C:\a.mkv", 2 * gb) is None
+    monkeypatch.setattr(actions.sys, "platform", "linux")
+    assert actions.permanent_delete_reason("/media/a.mkv", 60 * gb) is None   # XDG Trash handles it
+
+
+def test_delete_files_audits_permanent_deletion(tmp_path, monkeypatch):
+    """The audit row must tell the truth: a delete that bypasses the Recycle Bin is PERMANENT."""
     from dupdetect.ui import actions
 
     s, keep, disc = _pair(tmp_path)
     monkeypatch.setattr("send2trash.send2trash", os.remove)
-    monkeypatch.setattr(actions, "is_network_path", lambda p: True)
+    monkeypatch.setattr(actions, "permanent_delete_reason", lambda p, size: "network drive")
     res = actions.delete_files(s, [(str(disc), 10)])
     assert res.deleted == [str(disc)]
     assert s.conn.execute("SELECT dest FROM deletions").fetchone()[0] == "permanent"

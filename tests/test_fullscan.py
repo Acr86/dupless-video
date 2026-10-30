@@ -388,39 +388,82 @@ def test_exact_scan_detects_byte_identical_files(th, store, tmp_path):
     assert len(rep2["clusters"]) == 1
 
 
+def _mk_clip(p, val):
+    """A tiny real mp4 (ffprobe-able) of one flat colour — exact_scan needs a probeable file."""
+    av = pytest.importorskip("av")
+    c = av.open(str(p), "w"); s = c.add_stream("mpeg4", rate=10)
+    s.width = s.height = 64; s.pix_fmt = "yuv420p"
+    for _ in range(10):
+        fr = av.VideoFrame.from_ndarray(np.full((64, 64, 3), val, np.uint8),
+                                        format="rgb24").reformat(format="yuv420p")
+        for pk in s.encode(fr):
+            c.mux(pk)
+    for pk in s.encode():
+        c.mux(pk)
+    c.close()
+
+
+def _cluster_groups(store) -> list:
+    groups: dict = {}
+    for r in store.conn.execute("SELECT cluster_id, path FROM clusters"):
+        groups.setdefault(r["cluster_id"], set()).add(r["path"])
+    return sorted(map(sorted, groups.values()))
+
+
 def test_exact_scan_of_another_folder_keeps_prior_clusters(th, store, tmp_path):
     """Clusters are a derived view of the GLOBAL `matches` graph (A5), not of this run's targets.
     Scanning folder A, then folder B, must leave A's group in the duplicates list — exact_scan used
     to replace the whole table with ONLY B's hash groups, wiping every earlier result."""
     import shutil
 
-    av = pytest.importorskip("av")
-
-    def _mk(p, val):
-        c = av.open(str(p), "w"); s = c.add_stream("mpeg4", rate=10)
-        s.width = s.height = 64; s.pix_fmt = "yuv420p"
-        for _ in range(10):
-            fr = av.VideoFrame.from_ndarray(np.full((64, 64, 3), val, np.uint8),
-                                            format="rgb24").reformat(format="yuv420p")
-            for pk in s.encode(fr):
-                c.mux(pk)
-        for pk in s.encode():
-            c.mux(pk)
-        c.close()
-
     fa, fb = tmp_path / "A", tmp_path / "B"
     fa.mkdir(); fb.mkdir()
-    a1 = fa / "a1.mp4"; _mk(a1, 50); a2 = fa / "a2.mp4"; shutil.copyfile(a1, a2)
-    b1 = fb / "b1.mp4"; _mk(b1, 200); b2 = fb / "b2.mp4"; shutil.copyfile(b1, b2)
+    a1 = fa / "a1.mp4"; _mk_clip(a1, 50); a2 = fa / "a2.mp4"; shutil.copyfile(a1, a2)
+    b1 = fb / "b1.mp4"; _mk_clip(b1, 200); b2 = fb / "b2.mp4"; shutil.copyfile(b1, b2)
 
     exact_scan([str(fa)], store, th, workers=1, recursive=True)
     rep = exact_scan([str(fb)], store, th, workers=1, recursive=True)
     assert len(rep["clusters"]) == 1                      # the report still covers THIS run only
-    groups: dict = {}
-    for r in store.conn.execute("SELECT cluster_id, path FROM clusters"):
-        groups.setdefault(r["cluster_id"], set()).add(r["path"])
-    assert sorted(map(sorted, groups.values())) == sorted([sorted([str(a1), str(a2)]),
-                                                           sorted([str(b1), str(b2)])])
+    assert _cluster_groups(store) == sorted([sorted([str(a1), str(a2)]), sorted([str(b1), str(b2)])])
+
+
+def test_exact_scan_never_groups_one_physical_file_with_itself(th, store, tmp_path):
+    """Two paths to the SAME physical file (hard link here; two mounts of one NAS share in the field)
+    have identical bytes, but they are ONE file: grouping them as a T0 duplicate offers to delete the
+    only copy. exact_scan must skip such a 'group' and drop any stale T0 row between them."""
+    import os
+    a = tmp_path / "a.mp4"; _mk_clip(a, 80)
+    b = tmp_path / "b.mp4"
+    try:
+        os.link(a, b)
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links not supported here")
+    store.save_match(str(a), str(b), "CERTAIN", 1.0, "T0 (stale)")
+    rep = exact_scan([str(tmp_path)], store, th, workers=1, recursive=True)
+    assert rep["clusters"] == []
+    assert _cluster_groups(store) == []
+    assert not store.has_match(str(a), str(b))
+
+
+def test_exact_scan_keeps_a_manual_keep(th, store, tmp_path):
+    """Re-running a Fast scan over an UNCHANGED folder must not reset the user's '★ Set as master'."""
+    import shutil
+    a = tmp_path / "a.mp4"; _mk_clip(a, 120); b = tmp_path / "b.mp4"; shutil.copyfile(a, b)
+    exact_scan([str(tmp_path)], store, th, workers=1, recursive=True)
+    row = store.conn.execute("SELECT cluster_id, path FROM clusters WHERE is_keep=0").fetchone()
+    store.set_keep(row["cluster_id"], row["path"])        # the user picks the other copy
+    exact_scan([str(tmp_path)], store, th, workers=1, recursive=True)
+    keep = store.conn.execute("SELECT path FROM clusters WHERE is_keep=1").fetchone()["path"]
+    assert keep == row["path"]
+
+
+def test_reuse_untouched_drops_groups_touching_changed_files():
+    """Ranking reuse for a rebuild: keep the persisted KEEP of every group with no member re-analyzed
+    this run; a group touching a changed file must re-rank (its data may have moved)."""
+    from dupdetect.pipeline.fullscan import _reuse_untouched
+    snap = {frozenset({"/a", "/b"}): ("/b", {}), frozenset({"/c", "/d"}): ("/c", {})}
+    assert _reuse_untouched(snap, {"/d"}) == {frozenset({"/a", "/b"}): ("/b", {})}
+    assert _reuse_untouched(snap, set()) == snap
 
 
 # --------------------------------------------------------- apply_thresholds_to_store

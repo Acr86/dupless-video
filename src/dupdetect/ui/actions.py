@@ -1,5 +1,5 @@
-"""UI actions: open in VLC and delete files (to the system Trash; PERMANENT on a Windows network
-drive, which has no Recycle Bin — the UI confirms that explicitly).
+"""UI actions: open in VLC and delete files (to the system Trash; PERMANENT where Windows bypasses
+the Recycle Bin — network/removable drive, bin disabled, file too big — the UI confirms that).
 Logic separated from Qt to keep it testable. KEEP never reaches here (filtered by the model)."""
 from __future__ import annotations
 
@@ -132,6 +132,59 @@ def is_network_path(path: str) -> bool:
     return False
 
 
+_DRIVE_REMOVABLE = 2                                    # GetDriveTypeW: USB stick / SD card
+
+
+def _recycle_bin_capacity(root: str) -> int | None:
+    """Max bytes the Recycle Bin of drive `root` ('C:\\') accepts: 0 if the bin is DISABLED there
+    (NukeOnDelete), None if unknown. Windows deletes a file LARGER than this permanently and silently
+    (measured: C: ~48 GB, L: ~2 TB here). Read from the per-volume Explorer settings
+    (HKCU\\...\\BitBucket\\Volume\\{GUID}: MaxCapacity in MB). Never raises."""
+    try:
+        import ctypes
+        import winreg
+        buf = ctypes.create_unicode_buffer(64)
+        if not ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(root, buf, len(buf)):
+            return None
+        guid = buf.value[buf.value.index("{"):buf.value.index("}") + 1]
+        key = rf"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            if winreg.QueryValueEx(k, "NukeOnDelete")[0]:
+                return 0
+            return int(winreg.QueryValueEx(k, "MaxCapacity")[0]) * (1 << 20)
+    except (OSError, ValueError, ImportError, AttributeError):
+        return None
+
+
+def permanent_delete_reason(path: str, size: int) -> str | None:
+    """Why deleting `path` would bypass the Recycle Bin — PERMANENT and silent with send2trash — or None
+    when it goes to the Recycle Bin (restorable). Windows has no Recycle Bin on a network drive or a
+    REMOVABLE drive (USB stick / SD card), none on a drive where it is disabled, and permanently deletes
+    a file larger than the drive's Recycle Bin. Detected from the OS, never from the path's look. Unknown
+    -> None (no claim). Non-Windows -> None (the XDG/macOS Trash handles other mounts)."""
+    if is_network_path(path):
+        return "network drive"
+    if sys.platform != "win32":
+        return None
+    p = path.replace("/", "\\")
+    if p.startswith("\\\\?\\"):
+        p = p[4:]
+    if len(p) < 2 or p[1] != ":":
+        return None
+    root = p[0] + ":\\"
+    try:
+        if _drive_type(root) == _DRIVE_REMOVABLE:
+            return "removable drive"
+    except Exception:                                   # noqa: BLE001 — no kernel32: no claim
+        return None
+    cap = _recycle_bin_capacity(root)
+    if cap == 0:
+        return "Recycle Bin disabled on this drive"
+    if cap is not None and int(size or 0) > cap:
+        return f"larger than this drive's Recycle Bin ({cap / (1 << 30):.0f} GB max)"
+    return None
+
+
 @dataclass
 class DeleteResult:
     deleted: list[str]
@@ -149,9 +202,10 @@ def _really_gone(path: str, exists) -> bool:
 def delete_files(store: FingerprintStore, files: list[tuple[str, int]], *,
                  exists=os.path.exists) -> DeleteResult:
     """Sends `files` = [(path, size)] to the system Trash (Recycle Bin on Windows, XDG Trash on
-    Linux, Trash on macOS) via send2trash. On a local drive that is recoverable; on a Windows NETWORK
-    drive there is no Recycle Bin and the shell deletes PERMANENTLY — the UI confirms that explicitly
-    (`is_network_path`) and the audit row says 'permanent', never 'trash'. After each: audits it
+    Linux, Trash on macOS) via send2trash. Usually recoverable; but where Windows bypasses the Recycle
+    Bin (network/removable drive, bin disabled, file larger than the bin) the shell deletes PERMANENTLY
+    — the UI confirms that explicitly (`permanent_delete_reason`) and the audit row says 'permanent',
+    never 'trash'. After each: audits it
     (`record_deletion`) and REMOVES it from the index (`forget_file`: row + matches + cluster + .npy)
     so no ghost lingers. Must NEVER receive a KEEP (the model blocks it).
 
@@ -170,6 +224,7 @@ def delete_files(store: FingerprintStore, files: list[tuple[str, int]], *,
             store.forget_file(path)
             gone_before.append(path)
             continue
+        dest = "permanent" if permanent_delete_reason(path, size) else "trash"   # decided BEFORE deleting
         try:
             send2trash(os.path.normpath(path))
         except Exception as e:                          # noqa: BLE001
@@ -177,7 +232,7 @@ def delete_files(store: FingerprintStore, files: list[tuple[str, int]], *,
                 errors.append((path, str(e)))
                 continue
         try:
-            store.record_deletion(path, "permanent" if is_network_path(path) else "trash", size)
+            store.record_deletion(path, dest, size)
             store.forget_file(path)
             deleted.append(path)
             freed += int(size or 0)

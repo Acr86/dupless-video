@@ -34,6 +34,8 @@ from dupdetect.models import Probe, Quality, Record
 from dupdetect.quality.camrip import cam_score
 from dupdetect.quality.color import COLOR_VERSION, ColorStats
 from dupdetect.store import FingerprintStore
+from dupdetect.store.store import _is_mount, _missing_on_online_volume
+from dupdetect.util import same_physical_file
 
 
 def feature_version(embedder: Embedder, independent_scenes: bool = False,
@@ -150,6 +152,27 @@ def ensure_audio_coverage(path: str, store: FingerprintStore, duration_s: float,
     return cov
 
 
+def _foreign_path(path: str) -> bool:
+    """Is `path` written in the OTHER OS's form (a POSIX '/share/...' seen from Windows, or a Windows
+    'M:\\...' / UNC seen from Linux)? Such a donor is the same library re-mounted on another machine and
+    cannot be probed from here at all -> it is 'gone' for this host (the M:\\ <-> /share case)."""
+    if os.name == "nt":
+        return path.startswith("/") and not path.startswith("//")
+    return (len(path) >= 3 and path[0].isalpha() and path[1] == ":" and path[2] in "\\/") \
+        or path.startswith("\\\\")
+
+
+def _donor_gone(path: str, exists=os.path.exists) -> bool:
+    """Has the donor's file REALLY left (moved / re-mounted) — vs. sitting on an unplugged drive or a
+    NAS that is momentarily down? A bare exists() can't tell those apart, and calling an OFFLINE copy
+    'moved' would relocate (take over) a real duplicate's record. Same fail-safe guard as
+    prune_missing_files: gone only on an ONLINE volume with no disconnected mount above it. A path in
+    the other OS's form is gone for this host (see _foreign_path). `exists` is injectable for tests."""
+    if _foreign_path(path):
+        return True
+    return bool(_missing_on_online_volume([path], exists, os.path.isdir, _is_mount))
+
+
 def record_from_donor(cpu: CpuFeatures, store: FingerprintStore, fv: str):
     """M4 short-circuit: a byte-identical file (same SAMPLED hash AND size — the T0 standard, §0)
     already indexed under the SAME feature_version donates its content-derived features, so a MOVED
@@ -164,9 +187,12 @@ def record_from_donor(cpu: CpuFeatures, store: FingerprintStore, fv: str):
         return None
     # If the donor's OWN file is gone, this is the SAME file moved / re-mounted (M:\ -> /share), not a
     # second copy: rename the record to follow it so ONE record tracks the file (an orphan under the same
-    # content_hash+size would be a T0 duplicate of itself). A real duplicate (donor still on disk) is
-    # left as-is and cloned below. §0-safe: gated on the byte identity (content_hash+size), not the path.
-    if donor_path != cpu.path and not os.path.exists(donor_path):
+    # content_hash+size would be a T0 duplicate of itself). Same when the donor path still exists but IS
+    # this very file (two live mounts of one share, a hard link). A real duplicate — a different file on
+    # disk, or one on an OFFLINE volume (_donor_gone is fail-safe) — is left as-is and cloned below.
+    # §0-safe: gated on the byte identity (content_hash+size), not the path.
+    if donor_path != cpu.path and (_donor_gone(donor_path)
+                                   or same_physical_file(donor_path, cpu.path)):
         store.relocate_path(donor_path, cpu.path)
         donor_path = cpu.path
     try:

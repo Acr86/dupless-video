@@ -583,6 +583,11 @@ class FingerprintStore:
         c.execute("UPDATE OR REPLACE quality_overrides SET path=? WHERE path=?", (new, old))
         c.execute("UPDATE OR REPLACE feedback SET a_path=? WHERE a_path=?", (new, old))
         c.execute("UPDATE OR REPLACE feedback SET b_path=? WHERE b_path=?", (new, old))
+        # Renaming one endpoint can flip the pair's order: restore canonical a_path <= b_path, else
+        # vetoed_pairs() stops matching canonical_pair() and a 'not a duplicate' veto silently lapses.
+        # (SQLite reads both right-hand sides from the OLD row, so this is a true swap.)
+        c.execute("UPDATE OR REPLACE feedback SET a_path=b_path, b_path=a_path "
+                  "WHERE (a_path=? OR b_path=?) AND a_path > b_path", (new, new))
         c.commit()
 
     def delete_match(self, a: str, b: str, commit: bool = True) -> None:
