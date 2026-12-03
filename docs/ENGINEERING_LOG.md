@@ -11,6 +11,48 @@ Newest on top. Append-only in spirit. Deep rationale for the design invariants l
 
 ## Entries
 
+### "I click Delete and nothing happens" — files ARE deleted (NAS, permanent) but the list doesn't change
+- **Symptom:** confirm-delete of 74 files on the NAS (`M:`), tick "I understand", click → the list stays
+  the same, no visible error. DB on the same NAS (`M:\...\dupdetect.sqlite`, WAL).
+- **Root cause (measured):** the 74 files WERE deleted (all gone; parent dirs' mtime = the click
+  minute; every KEEP intact) but 0 `deletions` rows and an untouched WAL: every index write after
+  `send2trash` failed IMMEDIATELY (all in one minute — not the 30 s busy_timeout). The GUI's SQLite
+  connection had been open since the day before; Event Viewer (Kernel-Power 42/107) showed the PC
+  slept overnight and resumed 12 min before the click. A FRESH connection wrote fine + quick_check ok
+  → the long-lived handle to the SMB-hosted DB was dead after sleep. Then two app bugs hid it:
+  `delete_files` counted "bytes gone, index write failed" as an ERROR and kept the row, and the UI
+  showed the errors in a 5 s status-bar toast then redrew the list unchanged. The "already gone" branch
+  called `forget_file` unguarded → with the dead handle it raised out of the Qt slot, and the windowed
+  exe has no stderr: the traceback vanished (no log existed at all).
+- **Resolution (0.1.9):** (1) bytes gone ⇒ `deleted`, whatever happens to the index; a failed index
+  update goes to `DeleteResult.unrecorded` / `cleanup_error`, never raises; each write retried ONCE on
+  `store.reconnect()` (record + forget retried separately so a committed audit row isn't duplicated).
+  (2) Any delete problem → modal report + full list in app.log; the view drops files gone from disk and
+  `_start_reconcile` (fresh-connection `_PruneWorker`) heals the lingering rows. (3) `MainWindow.
+  nativeEvent` reopens the connection on `WM_POWERBROADCAST/PBT_APMRESUMEAUTOMATIC` (window HWND forced
+  with `winId()` so tray-hidden mode gets it; verified a hidden window receives it). (4) `applog`:
+  `<data dir>/logs/app.log` (excepthook incl. Qt-slot exceptions, threading.excepthook, faulthandler,
+  print() when there is no console; rolled at 2 MB); scan/watch run logs moved from %TEMP% to
+  `logs/scan-last.log` / `watch-last.log`; tray → "Open log folder".
+- **Not yet confirmed:** the exact SQLite error text (nothing was logged). `scripts/smb_sleep_probe.py`
+  reproduces it on a scratch DB across a real sleep and reports old-vs-fresh connection behavior.
+- **Recovery for the stranded rows:** Quit from the tray + reopen (on-open reconcile forgets them).
+- **Same sweep, related bugs fixed:** (a) the Problems-tab Delete (corrupt / index to rebuild) said
+  "Send to the Recycle Bin" with NO permanent warning on the NAS, audited `trash` with size 0, and hid
+  errors in a 4 s status message → now the same `_ConfirmDelete` (`keep_note=False`), `delete_files`
+  (which also clears the `problems` row) and `_report_delete`; the view drops rows gone from disk.
+  (b) The watcher's loop swallows cycle errors, so a dead connection failed EVERY cycle forever,
+  silently → `_run_cycle` reopens the store on a `sqlite3.Error`; `_drain_deleted` re-queues the event
+  whose forget failed (it was lost until the backstop sweep). (c) `_PruneWorker` (fresh connection)
+  now heals stranded `problems` rows too. (d) Confirm dialog said "The others go to the Recycle Bin"
+  when nothing was permanent.
+- **Files/refs:** `ui/actions.py` (`delete_files`, `_delete_one`, `_forget`, `_update_index`),
+  `store/store.py` (`reconnect`), `ui/main.py` (`_report_delete`, `_start_reconcile`,
+  `_delete_problem_paths`, `nativeEvent`, `_open_log_folder`), `ui/model.py` (`remove_problem_rows`),
+  `watch.py` (`_run_cycle`, `_drain_deleted`), `applog.py`; tests `test_delete_prune.py` (6 new),
+  `test_ui.py` (4 new + 1 extended), `test_watch.py` (2 new), `test_applog.py` (2 new).
+- **Scope:** fixed 2026-12-03 (0.1.9).
+
 ### Code-review sweep (0.1.8): same file under two mounts, KEEP on the ad copy, lost ★, Pass-2 crash/ledger
 - **Found by:** a full `/code-review` of `src/`; 4 of 10 confirmed by reading the code, the rest by a
   failing test first. All contract bugs except the Recycle Bin extension (user chose option B).

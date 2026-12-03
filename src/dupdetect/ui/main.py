@@ -3,6 +3,7 @@ tree, open in VLC, send to Recycle Bin with a confirmation that lists everything
 that recalibrates thresholds. Does not re-scan or retrain the network."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
@@ -33,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dupdetect import __version__, runtime
+from dupdetect import __version__, applog, runtime
 from dupdetect.store import FingerprintStore
 from dupdetect.ui import actions, startup
 from dupdetect.ui.data import clean_title, drift_report, is_actionable, load_clusters, sort_clusters
@@ -48,6 +49,7 @@ from dupdetect.ui.model import (
     checked_problems,
     problem_paths,
     remove_paths,
+    remove_problem_rows,
 )
 from dupdetect.ui.scan_panel import ScanPanel
 from dupdetect.ui.watch_panel import WatchPanel
@@ -55,6 +57,11 @@ from dupdetect.ui.watch_panel import WatchPanel
 _SORTS = [("Most copies", "copies"), ("Most reclaimable space", "space"),
           ("Highest confidence", "confidence")]
 _FILTERS = [("CERTAIN + HIGH", "actionable"), ("All", "all"), ("Review only ⚠", "review")]
+
+_log = logging.getLogger("dupdetect.ui")              # -> <data dir>/logs/app.log (applog)
+
+_WM_POWERBROADCAST = 0x0218                            # Windows power-state broadcast to top-level windows
+_PBT_APMRESUMEAUTOMATIC = 0x0012                        # ...the system resumed from sleep/hibernate
 
 
 def _gb(n: int) -> str:
@@ -77,7 +84,7 @@ class _PruneWorker(QThread):
     open/↻). Opens its OWN store handle (SQLite connections are per-thread; WAL lets it write while
     the GUI reads) and emits `done(n)` — a queued cross-thread signal — so the GUI refreshes safely.
     A failure is REPORTED (§2 skip-and-report), never raised into the UI."""
-    done = Signal(int)                                   # how many missing files were forgotten
+    done = Signal(int)                                   # how many missing files/problem rows were forgotten
 
     def __init__(self, db_path: str, parent=None):
         super().__init__(parent)
@@ -94,6 +101,9 @@ class _PruneWorker(QThread):
                 n = store.prune_missing_files()
                 if n:                                    # forgot >=1 file -> the match graph changed
                     _rebuild_clusters(store, load_thresholds(), reuse=prior)
+                # Problems rows too: the GUI's own prune (in refresh) runs on ITS connection, which is
+                # the one that may be dead — this is the fresh-connection heal for both tables.
+                n += store.prune_missing_problems()
             finally:
                 store.close()
         except Exception as e:                           # noqa: BLE001 — reconcile must not break the UI
@@ -168,6 +178,9 @@ class MainWindow(QMainWindow):
         if _icon.exists():
             self.setWindowIcon(QIcon(str(_icon)))
         self.resize(1100, 700)
+        self._resume_pending = False
+        self.winId()                                    # native HWND even when started hidden in the tray,
+        #                                               # so the resume broadcast (nativeEvent) reaches us
 
         self.search = QLineEdit(placeholderText="Search…")
         self.sort = QComboBox(); [self.sort.addItem(t, k) for t, k in _SORTS]
@@ -237,6 +250,7 @@ class MainWindow(QMainWindow):
             self._tray.isSystemTrayAvailable() and self._settings.value("close_to_tray", True, bool))
         self._act_close_tray.toggled.connect(self._set_close_to_tray)
         tray_menu.addSeparator()
+        tray_menu.addAction("Open log folder").triggered.connect(self._open_log_folder)
         tray_menu.addAction("Quit").triggered.connect(self._quit)
         # Always reflect the REAL watch state when the menu opens — otherwise the label goes stale
         # (idle cycles print nothing) and "Start watching" would actually STOP an active watcher.
@@ -263,8 +277,8 @@ class MainWindow(QMainWindow):
         self.btn_repair.clicked.connect(self._repair_indexes)
         rx_vlc = QPushButton("▶ Open in VLC")
         rx_vlc.clicked.connect(lambda: self._vlc_paths(self._checked_problem_paths(self.reindex_model)))
-        rx_del = QPushButton("🗑 Delete")
-        rx_del.clicked.connect(lambda: self._delete_problem_paths(self._checked_problem_paths(self.reindex_model)))
+        rx_del = self.rx_del = QPushButton("🗑 Delete")
+        rx_del.clicked.connect(lambda: self._delete_problem_paths(checked_problems(self.reindex_model)))
         rx_google = QPushButton("🔍 Google")
         rx_google.clicked.connect(lambda: self._google_checked(self.reindex_model))
         rx_export = QPushButton("📤 Export")
@@ -295,8 +309,8 @@ class MainWindow(QMainWindow):
         self.cx_sel = QLabel("Checked: 0 · 0 GB")
         cx_vlc = QPushButton("▶ Open in VLC")
         cx_vlc.clicked.connect(lambda: self._vlc_paths(self._checked_problem_paths(self.corrupt_model)))
-        cx_del = QPushButton("🗑 Delete")
-        cx_del.clicked.connect(lambda: self._delete_problem_paths(self._checked_problem_paths(self.corrupt_model)))
+        cx_del = self.cx_del = QPushButton("🗑 Delete")
+        cx_del.clicked.connect(lambda: self._delete_problem_paths(checked_problems(self.corrupt_model)))
         btn_open = QPushButton("📂 Open folder"); btn_open.clicked.connect(self._open_corrupt_folder)
         cx_google = QPushButton("🔍 Google")
         cx_google.clicked.connect(lambda: self._google_checked(self.corrupt_model))
@@ -414,12 +428,17 @@ class MainWindow(QMainWindow):
         exists() sweep no longer freezes the GUI thread on a cold disk. Forgets files deleted OUTSIDE
         the app (the watcher may not be running) using the store's volume+mount-aware guard, rebuilding
         only the clusters a removal touched (reuse -> no whisper/audio on the rest). Wired to OPEN,
-        switch_db, the ↻ button and 'Clean missing' — NEVER the per-keystroke filter signals.
+        switch_db, the ↻ button and 'Clean missing' — NEVER the per-keystroke filter signals."""
+        self.refresh()
+        self._start_reconcile()
+
+    def _start_reconcile(self):
+        """Start the background disk reconcile (_PruneWorker, its OWN fresh connection). Also used after
+        a delete whose index update failed: it forgets the rows of files already gone from disk.
 
         The reconcile is SKIPPED while a user SCAN holds the priority lock (the scan is re-persisting
         matches and owns the disk: don't race its concurrent-deletion guard §0 or compete for the HDD
         §1) and while a previous reconcile is still running. A failure is reported, never raised (§2)."""
-        self.refresh()
         try:
             from dupdetect.runtime import scan_in_progress
             if scan_in_progress():
@@ -436,7 +455,7 @@ class MainWindow(QMainWindow):
         """Background reconcile finished: reload only if it actually forgot something."""
         if n:
             self.refresh()
-            self._toast(f"{n} missing file(s) forgotten (deleted outside the app).")
+            self._toast(f"{n} file(s) no longer on disk removed from the lists.")
 
     def _on_watch_dups(self, n: int):
         """The background watcher found new duplicate clusters: a silent in-app toast + refresh, never
@@ -736,29 +755,29 @@ class MainWindow(QMainWindow):
                 w = csv.DictWriter(f, fieldnames=cols); w.writeheader(); w.writerows(rows)
         self._toast(f"Exported {len(rows)} item(s) to {fn}")
 
-    def _delete_problem_paths(self, paths: list[str]) -> None:
-        """Sends files from the reindex/corrupt tabs to the Recycle Bin (they are not in clusters):
-        send2trash + clears their problem record. Same behaviour as deleting duplicates."""
-        if not paths:
+    def _delete_problem_paths(self, files: list[tuple[str, int]]) -> None:
+        """Deletes checked files of the reindex/corrupt tabs EXACTLY like duplicates: the same
+        permanent-aware confirmation (network/removable drive, bin off, too large -> red warning + "I
+        understand"), the same `delete_files` (real size and 'permanent' audited, problem row cleared,
+        a failed index update never reported as "not deleted") and the same modal report. It used to
+        promise the Recycle Bin on the NAS — where the delete is permanent — and audit 'trash', size 0."""
+        if not files:
             _mbox(self, "Nothing checked", "Check ☑ the videos you want to delete.")
             return
-        if _mbox(
-                self, "Delete",
-                f"Send {len(paths)} file(s) to the Recycle Bin?",
-                QMessageBox.Yes | QMessageBox.Cancel) != QMessageBox.Yes:
+        if _ConfirmDelete(self, files, keep_note=False).exec() != QDialog.Accepted:
             return
-        from send2trash import send2trash
-        ok = 0
-        for p in paths:
-            try:
-                send2trash(os.path.normpath(p))
-                self.store.record_deletion(p, "trash", 0)
-                self.store.clear_problem(p)
-                ok += 1
-            except Exception as e:                       # noqa: BLE001
-                self.statusBar().showMessage(f"Error deleting {Path(p).name}: {e}", 4000)
-        self._toast(f"Sent {ok} to the Recycle Bin.")
-        self.refresh()
+        res = actions.delete_files(self.store, files)
+        self._report_delete(res)
+        try:
+            self.refresh()                               # reloads the problem tabs from the DB
+        except Exception:                                # noqa: BLE001 — a dead DB must not hide the result
+            _log.exception("Refresh after a Problems-tab delete failed")
+        gone = set(res.deleted) | set(res.already_gone)
+        for model in (self.reindex_model, self.corrupt_model):
+            remove_problem_rows(model, gone)             # the view follows the DISK, even if the index lags
+        self._update_problem_sel()
+        if res.unrecorded or res.cleanup_error:
+            self._start_reconcile()                      # fresh connection forgets the lingering rows
 
     def _update_sel(self, *_):
         files = checked_files(self.model)
@@ -815,23 +834,50 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
         res = actions.delete_files(self.store, files)
-        msg = f"Deleted {len(res.deleted)} · freed {_gb(res.freed_bytes)}"
-        if res.already_gone:
-            msg += f"\n{len(res.already_gone)} already gone from disk — removed from the list"
-        if res.errors:
-            msg += f"\n{len(res.errors)} errors:\n" + "\n".join(f"· {p}: {e}" for p, e in res.errors[:8])
-        self._toast(msg)                                 # silent, non-modal
+        self._report_delete(res)
         # Optimistic, INSTANT view update: drop the deleted rows (and any cluster left a singleton)
         # from the model in place — the user's own action must feel immediate and must NOT be undone
         # by a background full-scan rebuilding clusters on the same DB. forget_file already persisted
         # the removal (stat-guarded so the scan can't resurrect it); this only reconciles the VIEW,
         # avoiding a load_clusters round-trip that could race the scan's mid-flight cluster rebuild.
+        # Files gone from disk leave the view EVEN IF their index update failed (the view follows disk).
         if res.deleted or res.already_gone:
             remove_paths(self.model, set(res.deleted) | set(res.already_gone))
             self._update_sel()
             self._update_coverage()
         else:
             self.refresh()                               # nothing deleted (all errored) -> reflect state
+        if res.unrecorded or res.cleanup_error:
+            self._start_reconcile()                      # fresh connection forgets the lingering rows
+
+    def _report_delete(self, res: actions.DeleteResult) -> None:
+        """A clean delete -> silent toast. Any problem -> a MODAL report: a DESTRUCTIVE action's
+        failures must be impossible to miss (a 5 s toast hid 74 of them) — and on record in app.log
+        (every item, not the first 8) for when the dialog is long closed."""
+        msg = f"Deleted {len(res.deleted)} · freed {_gb(res.freed_bytes)}"
+        if res.already_gone:
+            msg += f"\n{len(res.already_gone)} already gone from disk — removed from the list"
+        problems = []
+        if res.errors:
+            problems.append(f"{len(res.errors)} file(s) could NOT be deleted (still on disk):\n"
+                            + "\n".join(f"· {p}: {e}" for p, e in res.errors[:8]))
+        if res.unrecorded or res.cleanup_error:
+            err = res.unrecorded[0][1] if res.unrecorded else res.cleanup_error
+            problems.append(f"{len(res.unrecorded)} deleted file(s) could not be removed from the index "
+                            f"({err}). They are gone from disk and from this list; the index is "
+                            "cleaned up in the background.")
+        if not problems:
+            self._toast(msg)                             # silent, non-modal
+            return
+        _log.error("Delete: %s; %d not deleted, %d deleted but not recorded%s", msg.replace("\n", "; "),
+                   len(res.errors), len(res.unrecorded),
+                   f", cleanup failed: {res.cleanup_error}" if res.cleanup_error else "")
+        for p, e in res.errors:
+            _log.error("  not deleted: %s: %s", p, e)
+        for p, e in res.unrecorded:
+            _log.error("  deleted, index not updated: %s: %s", p, e)
+        _mbox(self, "Deletion finished with problems", msg + "\n\n" + "\n\n".join(problems)
+              + f"\n\nDetails: {applog.log_dir() / 'app.log'}")
 
     def _context_menu(self, pos):
         idx = self.tree.indexAt(pos)
@@ -1109,6 +1155,19 @@ class MainWindow(QMainWindow):
         if repaired and self.scan_panel.start_if_idle():
             self._toast(f"Rebuilt {repaired} file(s) — re-scanning the library to detect their duplicates…")
 
+    def _open_log_folder(self):
+        """Opens the app's log folder (app.log + the last scan/watch run logs) to send back on a problem."""
+        import subprocess
+        folder = applog.log_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(folder))                # type: ignore[attr-defined]  # Windows
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except OSError as e:
+            _mbox(self, "Log folder", f"Could not open {folder}: {e}")
+
     def _open_corrupt_folder(self):
         self._open_folders(self._checked_problem_paths(self.corrupt_model))
 
@@ -1147,6 +1206,27 @@ class MainWindow(QMainWindow):
         # window closes -> quit explicitly so closing the X with the toggle OFF really exits.
         QApplication.instance().quit()
 
+    def nativeEvent(self, event_type, message):
+        """Windows: on resume from sleep, reopen the DB connection. Measured: after an overnight sleep
+        the long-lived handle to a DB on the NAS was dead (every write failed at once) while a fresh
+        connection worked — 74 files were deleted but none could be recorded. Deferred out of the
+        window procedure and coalesced (the broadcast can arrive more than once)."""
+        if bytes(event_type) == b"windows_generic_MSG" and not self._resume_pending:
+            import ctypes.wintypes
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message == _WM_POWERBROADCAST and msg.wParam == _PBT_APMRESUMEAUTOMATIC:
+                self._resume_pending = True
+                QTimer.singleShot(0, self._on_system_resume)
+        return super().nativeEvent(event_type, message)
+
+    def _on_system_resume(self):
+        self._resume_pending = False
+        try:
+            self.store.reconnect()
+            _log.info("System resumed: database connection reopened")
+        except Exception:                               # noqa: BLE001 — never break the UI; writes retry
+            _log.exception("Reconnect after resume failed")
+
 
 def _mbox(parent, title: str, text: str, buttons=QMessageBox.Ok, default=QMessageBox.NoButton) -> int:
     """A message box with NO icon -> no Windows 'ding' (the system sound is tied to the icon).
@@ -1167,17 +1247,20 @@ class _ConfirmDelete(QDialog):
     bin disabled on that drive, file larger than the bin) the deletion is PERMANENT: the dialog says
     so, tags each such file with its reason, and keeps OK disabled until the user ticks an explicit
     acknowledgement (a dedupe tool must not be a one-click way to lose a file). `_ack` is None when
-    every file goes to the Recycle Bin (plain confirm, no extra step)."""
-    def __init__(self, parent, files: list[tuple[str, int]]):
+    every file goes to the Recycle Bin (plain confirm, no extra step). `keep_note`: mention that the
+    KEEP ★ are untouched (duplicates); off for the Problems tabs, which have no KEEP."""
+    def __init__(self, parent, files: list[tuple[str, int]], keep_note: bool = True):
         super().__init__(parent)
         self.setWindowTitle("Confirm deletion")
         self.resize(720, 420)
         total = sum(s for _, s in files)
         why = {p: r for p, s in files if (r := actions.permanent_delete_reason(p, s))}
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(f"Delete {len(files)} file(s) · {_gb(total)}?  The KEEP ★ are NOT touched."
+        lay.addWidget(QLabel(f"Delete {len(files)} file(s) · {_gb(total)}?"
+                             + ("  The KEEP ★ are NOT touched." if keep_note else "")
                              + ("" if len(why) == len(files)
-                                else "  The others go to the Recycle Bin (restorable).")))
+                                else "  The others go to the Recycle Bin (restorable)." if why
+                                else "  They go to the Recycle Bin (restorable).")))
         self._ack = None
         if why:
             warn = QLabel(f"⚠ {len(why)} file(s) can't go to the Recycle Bin (network or removable "
@@ -1230,6 +1313,7 @@ def run(db_path: str, start_hidden: bool = False) -> int:
         probe.disconnectFromServer()
         return 0                                        # one already running -> don't duplicate window
     QLocalServer.removeServer(_SINGLETON)               # clean up orphaned socket from a crash
+    applog.setup_app_log()                              # the ONE instance owns app.log (no console)
 
     # Reopen the LAST-USED DB across sessions (the launch arg is only the first-run default).
     # Resolved HERE (the entry point), not in MainWindow, so direct MainWindow(db) use stays testable.

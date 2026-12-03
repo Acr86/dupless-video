@@ -358,6 +358,172 @@ def test_confirm_delete_requires_ack_for_permanent_files(monkeypatch):
     assert local._ack is None
     assert local.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).isEnabled()
 
+    from PySide6.QtWidgets import QLabel
+
+    def head(d):
+        return d.findChild(QLabel).text()
+    assert "The others go to the Recycle Bin" in head(dlg)            # mixed selection
+    assert "They go to the Recycle Bin" in head(local)               # none permanent: no "others"
+    assert "Recycle Bin" not in head(main._ConfirmDelete(None, [(r"M:\a.mp4", 10)]))   # all permanent
+
+
+def test_delete_with_problems_is_reported_modally_and_view_matches_disk(tmp_path, monkeypatch):
+    """Failures of a DESTRUCTIVE action must be impossible to miss: a 5 s status-bar toast hid 74
+    'errors' while those files were already permanently deleted, and the list was redrawn unchanged.
+    Now: files gone from disk leave the view, problems go to a modal dialog, and a failed index update
+    kicks the background disk reconcile (fresh connection) to heal the lingering rows."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QDialog
+
+    from dupdetect.ui import actions
+    from dupdetect.ui import main as _m
+    from dupdetect.ui.main import MainWindow
+
+    _quiet_reconcile(monkeypatch)
+    db = tmp_path / "del.sqlite"
+    st = FingerprintStore(db)
+    for p, keep in (("/k", True), ("/gone", False), ("/stuck", False)):
+        st.save(_rec(p), feature_version="fv")
+        st.save_cluster(0, p, is_keep=keep)
+    st.save_match("/k", "/gone", "CERTAIN", 0.99, "T1")
+    st.save_match("/k", "/stuck", "CERTAIN", 0.99, "T1")
+    st.close()
+    QApplication.instance() or QApplication([])
+    w = MainWindow(str(db))
+    _settle(w)
+
+    shown = []
+    monkeypatch.setattr(_m, "_mbox", lambda parent, title, text, *a, **k: shown.append(text) or 0)
+    monkeypatch.setattr(_m, "checked_files", lambda model: [("/gone", 10), ("/stuck", 10)])
+    monkeypatch.setattr(_m, "_ConfirmDelete",
+                        type("_Yes", (), {"__init__": lambda self, *a: None,
+                                          "exec": lambda self: QDialog.Accepted}))
+    monkeypatch.setattr(actions, "delete_files", lambda store, files: actions.DeleteResult(
+        deleted=["/gone"], errors=[("/stuck", "access denied")], freed_bytes=10,
+        unrecorded=[("/gone", "disk I/O error")]))
+    reconciles = []
+    monkeypatch.setattr(w, "_start_reconcile", lambda: reconciles.append(1))
+
+    w._delete_selected()
+    assert len(shown) == 1                                  # one modal report, not a fleeting toast
+    assert "access denied" in shown[0] and "disk I/O error" in shown[0]
+    head = w.model.invisibleRootItem().child(0)
+    from dupdetect.ui.model import PATH_ROLE
+    paths = {head.child(j).data(PATH_ROLE) for j in range(head.rowCount())}
+    assert "/gone" not in paths and "/stuck" in paths       # view matches the disk
+    assert reconciles == [1]                                # the lingering row gets healed
+    w._really_quit = True
+    w.close()
+
+
+def test_problem_tab_delete_warns_permanent_and_reports_like_duplicates(tmp_path, monkeypatch):
+    """The Problems tabs' Delete promised 'Send to the Recycle Bin' and audited 'trash' even on the NAS
+    (permanent there), with size 0, and hid errors in a 4 s status message. It now uses the SAME
+    permanent-aware confirmation (sizes included), the same delete + modal report, and the view drops
+    files gone from disk even when their index update failed."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QDialog
+
+    from dupdetect.ui import actions
+    from dupdetect.ui import main as _m
+    from dupdetect.ui.main import MainWindow
+    from dupdetect.ui.model import PATH_ROLE
+
+    _quiet_reconcile(monkeypatch)
+    db = tmp_path / "prob.sqlite"
+    st = FingerprintStore(db)
+    st.save_problem("/bad1.mkv", "moov atom not found", category="corrupt")
+    st.save_problem("/bad2.mkv", "moov atom not found", category="corrupt")
+    st.close()
+    QApplication.instance() or QApplication([])
+    w = MainWindow(str(db))
+    _settle(w)
+    root = w.corrupt_model.invisibleRootItem()
+    for i in range(root.rowCount()):
+        root.child(i).setCheckState(Qt.Checked)
+
+    confirmed, shown, reconciles = [], [], []
+
+    class _Confirm:
+        def __init__(self, parent, files, **k):
+            confirmed.append((files, k))
+
+        def exec(self):
+            return QDialog.Accepted
+    monkeypatch.setattr(_m, "_ConfirmDelete", _Confirm)
+    monkeypatch.setattr(_m, "_mbox", lambda parent, title, text, *a, **k: shown.append(text) or 0)
+    monkeypatch.setattr(actions, "delete_files", lambda store, files: actions.DeleteResult(
+        deleted=["/bad1.mkv"], errors=[], freed_bytes=0, unrecorded=[("/bad1.mkv", "disk I/O error")]))
+    monkeypatch.setattr(w, "_start_reconcile", lambda: reconciles.append(1))
+
+    w.cx_del.click()
+    files, kwargs = confirmed[0]
+    assert [p for p, _ in files] == ["/bad1.mkv", "/bad2.mkv"]        # (path, size), not bare paths
+    assert kwargs.get("keep_note") is False                            # no "KEEP ★" line here
+    assert len(shown) == 1 and "disk I/O error" in shown[0]
+    root = w.corrupt_model.invisibleRootItem()
+    left = {root.child(i).data(PATH_ROLE) for i in range(root.rowCount())}
+    assert left == {"/bad2.mkv"}                                       # deleted row gone despite the DB
+    assert reconciles == [1]
+    w._really_quit = True
+    w.close()
+
+
+def test_prune_worker_also_heals_problem_rows(tmp_path):
+    """The background reconcile (fresh connection) heals stranded Problems rows too, not only files."""
+    pytest.importorskip("PySide6")
+    from dupdetect.ui.main import _PruneWorker
+
+    db = tmp_path / "pw.sqlite"
+    st = FingerprintStore(db)
+    st.save_problem(str(tmp_path / "gone.mkv"), "timeout")          # online volume, file absent
+    st.close()
+    got = []
+    w = _PruneWorker(str(db))
+    w.done.connect(got.append)
+    w.run()                                                           # synchronously, this thread
+    st = FingerprintStore(db)
+    assert st.problems() == [] and got == [1]
+    st.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="WM_POWERBROADCAST is a Windows message")
+def test_resume_from_sleep_reopens_the_db_connection(tmp_path, monkeypatch):
+    """After a sleep the GUI's long-lived DB handle (on a NAS) was dead; on the resume broadcast the
+    window reopens it — once, even if the broadcast arrives twice — and the store keeps working."""
+    import ctypes.wintypes
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QByteArray
+    from PySide6.QtWidgets import QApplication
+
+    from dupdetect.ui import main as _m
+    from dupdetect.ui.main import MainWindow
+
+    _quiet_reconcile(monkeypatch)
+    monkeypatch.setattr(_m, "_mbox", lambda *a, **k: 0)   # processEvents: neutralize pending modals
+    QApplication.instance() or QApplication([])
+    w = MainWindow(str(tmp_path / "r.sqlite"))
+    _settle(w)
+    calls = []
+    real = w.store.reconnect
+    monkeypatch.setattr(w.store, "reconnect", lambda: (calls.append(1), real()))
+    old = w.store.conn
+    msg = ctypes.wintypes.MSG(message=0x0218, wParam=0x0012)          # PBT_APMRESUMEAUTOMATIC
+    other = ctypes.wintypes.MSG(message=0x0218, wParam=0x0004)        # PBT_APMSUSPEND: ignored
+    from shiboken6 import VoidPtr  # what Qt's real dispatch passes
+    for m in (other, msg, msg):
+        w.nativeEvent(QByteArray(b"windows_generic_MSG"), VoidPtr(ctypes.addressof(m)))
+    QApplication.processEvents()
+    assert calls == [1] and w.store.conn is not old
+    assert w.store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+    w._really_quit = True
+    w.close()
+
 
 def test_build_model_preserves_selection(store, monkeypatch):
     """Rebuilding the tree (e.g. after 'Set as master') must preserve checked state:

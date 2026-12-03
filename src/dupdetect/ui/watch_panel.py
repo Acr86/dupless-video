@@ -192,9 +192,16 @@ class WatchPanel(QGroupBox):
         # REAL cause inline AND in a one-time dialog (the panel has no live console / details button).
         cause = summarize_error(self._log)
         self.status.setText(f"❌ Watcher crashed (exit {code}) — {cause[:140]}")
+        from dupdetect import applog
+        logpath = applog.log_dir() / "watch-last.log"    # the full captured output, kept for diagnosis
+        try:
+            logpath.parent.mkdir(parents=True, exist_ok=True)
+            logpath.write_text("\n".join(self._log) or "(no output)", encoding="utf-8")
+        except OSError:
+            logpath = "(could not write the log)"
         box = QMessageBox(self)
         box.setIcon(QMessageBox.NoIcon)                  # no icon -> no Windows system sound
         box.setWindowTitle("Background watch failed")
         box.setText(f"The background watcher stopped unexpectedly (exit code {code}).\n\n"
-                    f"Cause: {cause}")
+                    f"Cause: {cause}\n\nFull log: {logpath}")
         box.exec()

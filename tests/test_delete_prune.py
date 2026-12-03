@@ -112,6 +112,133 @@ def test_delete_files_counts_a_shell_error_when_the_file_is_gone(tmp_path, monke
     s.close()
 
 
+def _broken_index(s, monkeypatch):
+    """Make every index write fail the way a long-lived SQLite handle on an SMB share does after the PC
+    sleeps (the handle is dead; the error is immediate, not a lock wait)."""
+    import sqlite3
+
+    def _fail(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+    for name in ("record_deletion", "forget_file", "prune_singleton_clusters"):
+        monkeypatch.setattr(s, name, _fail)
+
+
+def test_delete_files_reports_a_deleted_file_even_if_the_index_write_fails(tmp_path, monkeypatch):
+    """The bytes are GONE (permanently, on a NAS): the file must be reported as DELETED even when the
+    index update after it fails. Before, it was reported as an error and its row stayed, so the UI
+    redrew the list unchanged ("I clicked Delete and nothing happened") while 74 files were already
+    gone. The failed index update is reported separately (`unrecorded`) for the disk reconcile to heal."""
+    from dupdetect.ui import actions
+
+    s, keep, disc = _pair(tmp_path)
+    monkeypatch.setattr("send2trash.send2trash", os.remove)
+    _broken_index(s, monkeypatch)
+    monkeypatch.setattr(s, "reconnect", lambda: None)      # the retry hits the same dead index
+    res = actions.delete_files(s, [(str(disc), 10)])
+    assert res.deleted == [str(disc)] and res.freed_bytes == 10
+    assert res.errors == []                                # nothing is still on disk
+    assert [p for p, _ in res.unrecorded] == [str(disc)]
+    assert "disk I/O error" in res.unrecorded[0][1]
+    assert res.cleanup_error and "disk I/O error" in res.cleanup_error   # reported, never raised
+    assert keep.exists()
+
+
+def test_delete_files_already_gone_with_a_dead_index_does_not_raise(tmp_path, monkeypatch):
+    """The 'already gone' branch forgot the row OUTSIDE any guard: with a dead index handle it raised
+    out of a Qt slot, where a windowed app loses the traceback (the click did literally nothing)."""
+    from dupdetect.ui import actions
+
+    s, keep, disc = _pair(tmp_path)
+    disc.unlink()
+    _broken_index(s, monkeypatch)
+    monkeypatch.setattr(s, "reconnect", lambda: None)
+    res = actions.delete_files(s, [(str(disc), 10)])
+    assert res.already_gone == [str(disc)] and res.errors == []
+    assert [p for p, _ in res.unrecorded] == [str(disc)]
+
+
+def test_delete_files_reconnects_once_and_records_the_deletion(tmp_path, monkeypatch):
+    """A dead index handle (SMB session dropped while the PC slept, NAS reboot) heals with a FRESH
+    connection — measured: a new connection to the same DB writes fine. delete_files reopens once and
+    retries the index update, so the deletion is audited and the row forgotten in the same click."""
+    import sqlite3
+
+    from dupdetect.ui import actions
+
+    s, keep, disc = _pair(tmp_path)
+    monkeypatch.setattr("send2trash.send2trash", os.remove)
+    real_record = FingerprintStore.record_deletion
+
+    def _dead(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(s, "record_deletion", _dead)       # instance attr: dies until reconnect()
+    real_reconnect = s.reconnect
+
+    def _reconnect():
+        real_reconnect()
+        monkeypatch.setattr(s, "record_deletion", lambda *a: real_record(s, *a))
+    monkeypatch.setattr(s, "reconnect", _reconnect)
+    res = actions.delete_files(s, [(str(disc), 10)])
+    assert res.deleted == [str(disc)] and res.unrecorded == [] and res.errors == []
+    assert s.conn.execute("SELECT COUNT(*) FROM deletions").fetchone()[0] == 1
+    assert load_clusters(s) == []
+    s.close()
+
+
+def test_delete_files_retry_does_not_duplicate_the_audit_row(tmp_path, monkeypatch):
+    """The audit row committed, then forgetting the row hit a dead handle: the retry must redo ONLY the
+    forget, not insert a second audit row."""
+    import sqlite3
+
+    from dupdetect.ui import actions
+
+    s, keep, disc = _pair(tmp_path)
+    monkeypatch.setattr("send2trash.send2trash", os.remove)
+    real_forget = FingerprintStore.forget_file
+    fails = [1]
+
+    def _forget_once(p, commit=True):
+        if fails and fails.pop():
+            raise sqlite3.OperationalError("disk I/O error")
+        return real_forget(s, p, commit)
+    monkeypatch.setattr(s, "forget_file", _forget_once)
+    res = actions.delete_files(s, [(str(disc), 10)])
+    assert res.deleted == [str(disc)] and res.unrecorded == []
+    assert s.conn.execute("SELECT COUNT(*) FROM deletions").fetchone()[0] == 1
+    assert load_clusters(s) == []
+    s.close()
+
+
+def test_delete_files_also_clears_the_problem_record(tmp_path, monkeypatch):
+    """Files listed in the Problems tabs (corrupt / index to rebuild) go through the same delete: once
+    deleted (or found already gone) their `problems` row must go too, with the real size audited."""
+    from dupdetect.ui import actions
+
+    s = FingerprintStore(tmp_path / "p.sqlite")
+    bad = tmp_path / "bad.mkv"; bad.write_bytes(b"xx")
+    gone = tmp_path / "gone.mkv"                          # never on disk: already gone
+    s.save_problem(str(bad), "moov atom not found")
+    s.save_problem(str(gone), "timeout")
+    monkeypatch.setattr("send2trash.send2trash", os.remove)
+    res = actions.delete_files(s, [(str(bad), 2), (str(gone), 0)])
+    assert res.deleted == [str(bad)] and res.already_gone == [str(gone)] and res.unrecorded == []
+    assert s.problems() == []
+    assert [r[0] for r in s.conn.execute("SELECT size FROM deletions")] == [2]   # real size audited
+    s.close()
+
+
+def test_store_reconnect_opens_a_fresh_working_connection(tmp_path):
+    s = FingerprintStore(tmp_path / "r.sqlite")
+    s.save(_rec("/K"), "fv")
+    old = s.conn
+    s.reconnect()
+    assert s.conn is not old
+    assert s.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert s.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    assert s.load("/K") is not None                        # row_factory restored (load uses names)
+    s.close()
+
+
 def test_is_network_path(monkeypatch):
     """UNC shares and mapped network drives have NO Recycle Bin on Windows (send2trash deletes them
     permanently), so the UI must know which paths those are. Local drives are not network."""

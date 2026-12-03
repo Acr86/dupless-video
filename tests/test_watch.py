@@ -396,6 +396,55 @@ def test_watch_loop_no_full_sweep_during_scan(tmp_path, monkeypatch):
     s.close()
 
 
+def test_watch_loop_reopens_a_dead_db_connection(tmp_path, monkeypatch):
+    """The watcher holds ONE connection for days; after the PC sleeps a DB on a NAS can leave it dead.
+    Its loop swallows cycle errors (never dies), so without a reconnect it failed EVERY cycle forever,
+    silently. A database error now reopens the connection and the next cycle works."""
+    import sqlite3
+
+    th = load_thresholds(); s = FingerprintStore(tmp_path / "w.sqlite")
+    ctx = watch.WatchContext(str(tmp_path), s, _DummyEmbedder(), th)
+    monkeypatch.setattr(watch, "scan_in_progress", lambda: False)
+    reconnects = []
+    real = s.reconnect
+    monkeypatch.setattr(s, "reconnect", lambda: (reconnects.append(1), real()))
+    calls = iter([sqlite3.OperationalError("disk I/O error"), None])
+
+    def _removals(*a, **k):
+        err = next(calls)
+        if err:
+            raise err
+        return watch.CycleResult(removed=1)
+    monkeypatch.setattr(watch, "reconcile_removals", _removals)
+    monkeypatch.setattr(watch, "ingest_new", lambda *a, **k: watch.CycleResult())
+    seen = []
+    stops = iter([False, False, True])
+    watch.watch_loop(ctx, tuning=watch.WatchTuning(interval=10), on_cycle=seen.append,
+                     sleep=lambda _t: None, stop=lambda: next(stops))
+    assert reconnects == [1]                             # only after the database error
+    assert seen[0].errors and seen[1].removed == 1       # failed once, then healed
+    s.close()
+
+
+def test_drain_deleted_keeps_the_event_when_the_db_write_fails(tmp_path, monkeypatch):
+    """A deletion event popped from the queue was LOST if forgetting it failed (dead DB handle): the
+    ghost stayed listed until the backstop sweep, many cycles later. It goes back to the queue."""
+    import sqlite3
+    from collections import deque
+
+    s = FingerprintStore(tmp_path / "d.sqlite")
+    gone = str(tmp_path / "gone.mp4")
+    q = deque([gone])
+
+    def _dead(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(s, "forget_file", _dead)
+    with pytest.raises(sqlite3.OperationalError):
+        watch._drain_deleted(q, s)
+    assert list(q) == [gone]                             # retried next cycle, after the reconnect
+    s.close()
+
+
 def test_watch_loop_frees_gpu_cache_when_idle(tmp_path, monkeypatch):
     """An idle cycle (nothing embedded) releases the embedder's cached GPU VRAM, so a 24/7 watcher
     stops squatting the GPU between cycles."""

@@ -201,6 +201,15 @@ def checked_problems(model: QStandardItemModel) -> list[tuple[str, int]]:
     return out
 
 
+def remove_problem_rows(model: QStandardItemModel, paths: set[str]) -> int:
+    """Drops the file rows (with their detail child) whose path is in `paths`, in place. Returns how many."""
+    root = model.invisibleRootItem()
+    gone = [i for i in range(root.rowCount()) if root.child(i).data(PATH_ROLE) in paths]
+    for i in reversed(gone):
+        root.removeRow(i)
+    return len(gone)
+
+
 def problem_paths(model: QStandardItemModel) -> list[str]:
     """All paths in the problem tree (for 'Rebuild' which acts on the whole group)."""
     root = model.invisibleRootItem()

@@ -191,6 +191,10 @@ class DeleteResult:
     errors: list[tuple[str, str]]                       # (path, message)
     freed_bytes: int
     already_gone: list[str] = field(default_factory=list)   # listed, but already gone from disk
+    # Gone from disk (in `deleted` / `already_gone`) but the index update failed even after a fresh
+    # connection: (path, error). The row lingers until the disk reconcile (prune_missing_files) heals it.
+    unrecorded: list[tuple[str, str]] = field(default_factory=list)
+    cleanup_error: str | None = None                    # prune_singleton_clusters failed (reported)
 
 
 def _really_gone(path: str, exists) -> bool:
@@ -212,37 +216,72 @@ def delete_files(store: FingerprintStore, files: list[tuple[str, int]], *,
     A file already gone from an online volume is forgotten as `already_gone` (no error, no audit: we
     didn't delete it). A send2trash error after which the file is gone counts as deleted — otherwise
     its row stayed and every retry failed with "[Errno 2] ... '\\\\?\\M:\\...'" (send2trash's
-    long-path form). `exists` is injectable for the offline-volume guard in tests."""
+    long-path form). `exists` is injectable for the offline-volume guard in tests.
+
+    Once the bytes are gone the file IS deleted, whatever happens to the index: a failed index update
+    goes to `unrecorded`, never `errors` (it used to be an error that kept the row, so the UI redrew
+    74 permanently deleted files as if nothing had happened). The update is retried once on a fresh
+    connection (`store.reconnect`) — the dead-handle-after-sleep case on an SMB-hosted DB."""
     from send2trash import send2trash
 
-    deleted: list[str] = []
-    errors: list[tuple[str, str]] = []
-    gone_before: list[str] = []
-    freed = 0
+    res = DeleteResult(deleted=[], errors=[], freed_bytes=0)
     for path, size in files:
         if not exists(path) and _really_gone(path, exists):
-            store.forget_file(path)
-            gone_before.append(path)
-            continue
-        dest = "permanent" if permanent_delete_reason(path, size) else "trash"   # decided BEFORE deleting
-        try:
-            send2trash(os.path.normpath(path))
-        except Exception as e:                          # noqa: BLE001
-            if not _really_gone(path, exists):          # still there, or the volume is offline
-                errors.append((path, str(e)))
-                continue
-        try:
-            store.record_deletion(path, dest, size)
-            store.forget_file(path)
-            deleted.append(path)
-            freed += int(size or 0)
-        except Exception as e:                          # noqa: BLE001
-            errors.append((path, str(e)))
-    if deleted or gone_before:
+            res.already_gone.append(path)
+            err = _update_index(store, lambda p=path: _forget(store, p))
+        else:
+            err = _delete_one(store, path, size, res, send2trash, exists)
+        if err:
+            res.unrecorded.append((path, err))
+    if res.deleted or res.already_gone:
         # A cluster left with 1 file is no longer a duplicate group: prune it so
         # it does not appear in the list (the remaining keep is intact in `files` and on disk).
-        store.prune_singleton_clusters()
-    return DeleteResult(deleted=deleted, errors=errors, freed_bytes=freed, already_gone=gone_before)
+        res.cleanup_error = _update_index(store, store.prune_singleton_clusters)
+    return res
+
+
+def _delete_one(store: FingerprintStore, path: str, size: int, res: DeleteResult,
+                send2trash, exists) -> str | None:
+    """Deletes one present file into `res` (deleted/freed, or errors if it is still there). Returns the
+    index-update error to report as `unrecorded`, else None."""
+    dest = "permanent" if permanent_delete_reason(path, size) else "trash"   # decided BEFORE deleting
+    try:
+        send2trash(os.path.normpath(path))
+    except Exception as e:                              # noqa: BLE001
+        if not _really_gone(path, exists):              # still there, or the volume is offline
+            res.errors.append((path, str(e)))
+            return None
+    res.deleted.append(path)                            # the bytes are gone: deleted, whatever follows
+    res.freed_bytes += int(size or 0)
+    # Two writes, each retried on its own: retrying them as a pair would duplicate a committed audit row.
+    err = _update_index(store, lambda: store.record_deletion(path, dest, size))
+    return _update_index(store, lambda: _forget(store, path)) or err
+
+
+def _forget(store: FingerprintStore, path: str) -> None:
+    """A deleted file leaves the WHOLE index: its record/matches/cluster (forget_file) and its Problems
+    row (the corrupt / index-to-rebuild tabs delete through here too) — one commit, idempotent."""
+    store.forget_file(path, commit=False)
+    store.clear_problem(path)                           # commits both
+
+
+def _update_index(store: FingerprintStore, write) -> str | None:
+    """Runs an index write; on a database error reopens the connection ONCE and retries. Returns None on
+    success, else the error text (reported by the caller — a delete must never raise out of the UI)."""
+    import sqlite3
+    try:
+        write()
+        return None
+    except sqlite3.Error:
+        pass
+    except Exception as e:                              # noqa: BLE001 — not a dead handle: no retry
+        return str(e)
+    try:
+        store.reconnect()
+        write()
+        return None
+    except Exception as e:                              # noqa: BLE001
+        return str(e)
 
 
 def apply_thresholds(theta_v: float, theta_a: float, config_path: str | None = None,
