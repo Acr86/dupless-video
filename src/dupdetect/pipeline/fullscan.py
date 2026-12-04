@@ -55,6 +55,7 @@ from dupdetect.quality.color import CLIP_DOWNGRADE_MARGIN, GRADE_DIVERGENCE
 from dupdetect.quality.language import detect_language
 from dupdetect.store import FingerprintStore
 from dupdetect.store.store import canonical_pair
+from dupdetect.util import same_physical_file
 
 
 def _short(path: str, n: int = 34) -> str:
@@ -305,6 +306,7 @@ def full_scan(targets, store: FingerprintStore, embedder: Embedder,
     # runs they're all 'fresh' again). Empty on a no-change re-run -> Pass-2 skips every prior pair.
     # Only needed when we'll actually match (skip the has_fresh sweep on a Pass-1-only re-index).
     changed = _changed_paths(paths, store, fv, force) if match else set()
+    prior = _snapshot_clusters(store) if match else {}   # ranking to reuse for untouched groups
     skipped = _pass1(paths, store, embedder, th, fv, force, workers, independent_scenes,
                      progress, decode_workers=decode_workers)
     if eager_coverage:                             # Deep: whole-file coverage for ALL (incremental)
@@ -331,7 +333,8 @@ def full_scan(targets, store: FingerprintStore, embedder: Embedder,
                               evaluated=evaluated, changed=changed, fingerprint=fingerprint)
 
     _apply_name_grouping(store, th)                # name copies (N) -> NAME_COPY (probable)
-    clusters_out = _rebuild_clusters(store, th, progress=progress)
+    clusters_out = _rebuild_clusters(store, th, reuse=_reuse_untouched(prior, changed),
+                                     progress=progress)
     return {"clusters": clusters_out, "review_queue": review, "editions": editions,
             "skipped": skipped, "excluded_by_height": excluded_by_height}
 
@@ -425,11 +428,12 @@ def _pass2_parallel(paths, store, index, th, workers, progress,
     ondisk: dict[str, bool] = {}                   # §0 concurrent-deletion guard memo
     if progress:
         tqdm.write(f"Pass 2: matching candidate pairs on {workers} workers…")
+    # A copy trashed mid-scan (or briefly unreachable) is neither persisted (don't resurrect it) nor
+    # ledgered (retry it next scan) — the generator applies `persistable` before both.
     for a, b, vval, conf, reason, ad_off, aj, vj, sj in match_pairs_parallel(
             paths, store, index, th, workers, progress=progress,
-            evaluated=evaluated, changed=changed, fingerprint=fingerprint):
-        if not _both_on_disk(a, b, ondisk):        # a copy was trashed mid-scan -> don't resurrect it
-            continue
+            evaluated=evaluated, changed=changed, fingerprint=fingerprint,
+            persistable=lambda x, y: _both_on_disk(x, y, ondisk)):
         store.save_match(a, b, vval, conf, reason, ad_offset_s=ad_off,
                          audio_json=json.dumps(aj), video_json=json.dumps(vj),
                          scenes_json=json.dumps(sj))
@@ -439,9 +443,12 @@ def _pass2_parallel(paths, store, index, th, workers, progress,
 
 def _persist_match(store, src: str, res, review, editions) -> None:
     """Persist ONE match result (C3 ad_offset + audio/video/scenes JSON) and route it into the
-    review/editions queues. Extracted to keep `_pass2_sequential`'s loop flat."""
+    review/editions queues. Extracted to keep `_pass2_sequential`'s loop flat. match() aligns every
+    pair in CANONICAL order, so its directional fields (offset, ad_dir, superset_dir) are already
+    relative to the canonical a_path -> save in that order (no swap/negation by save_match)."""
+    ca, cb = canonical_pair(src, res.candidate_path)
     store.save_match(
-        src, res.candidate_path, res.verdict.value, res.confidence, res.reason,
+        ca, cb, res.verdict.value, res.confidence, res.reason,
         ad_offset_s=(res.video.offset if res.video else None),   # C3
         audio_json=json.dumps(asdict(res.audio)) if res.audio else "",
         video_json=json.dumps(asdict(res.video)) if res.video else "",
@@ -508,6 +515,15 @@ def _snapshot_clusters(store: FingerprintStore) -> dict:
     return {frozenset(e["paths"]): (e["keep"], e["reasons"]) for e in by_cid.values()}
 
 
+def _reuse_untouched(snapshot: dict, touched) -> dict:
+    """The part of a `_snapshot_clusters` map a rebuild may reuse: every group with NO member in
+    `touched` (files (re)analyzed this run, whose data may have moved — a re-encode). Those groups keep
+    their persisted KEEP — including a manual '★ Set as master' — and skip rank_cluster; a group touching
+    a changed file, or whose membership changed, re-ranks fresh."""
+    touched = set(touched)
+    return {k: v for k, v in snapshot.items() if not (k & touched)}
+
+
 def _stable_cluster_id(members: list[str]) -> int:
     """A content-derived, STABLE cluster id (56-bit) from the component's lexicographically smallest
     member. Two INDEPENDENT rebuilds therefore agree on the id for a given component, and DISTINCT
@@ -526,10 +542,10 @@ def _rebuild_clusters(store: FingerprintStore, th: Thresholds, reuse: dict | Non
     for a different component, so distinct match-components are never fused. Union-find over all
     duplicate pairs; a removed hub correctly SPLITS its cluster.
 
-    `reuse` (a `_snapshot_clusters` map taken BEFORE a removal): a rebuilt group whose membership is
-    unchanged keeps its persisted KEEP/rank_reason instead of re-running rank_cluster — so deleting a
-    file only re-ranks the clusters it actually touched. NOT passed by full_scan / ingest, where a
-    member's data may have changed (re-encode) and ranking must be fresh."""
+    `reuse` (a `_snapshot_clusters` map taken BEFORE a change): a rebuilt group whose membership is
+    unchanged keeps its persisted KEEP/rank_reason (incl. a manual ★) instead of re-running rank_cluster
+    — so a deletion or an ingest only re-ranks the clusters it actually touched. full_scan / ingest pass
+    `_reuse_untouched(snapshot, changed)`: a group with a re-analyzed member (re-encode) ranks fresh."""
     reuse = reuse or {}
     uf = UnionFind()
     # A user "not a duplicate" veto OUTRANKS the content verdict: never union a vetoed pair. This is
@@ -622,7 +638,21 @@ def _hash_exact(todo, store, by_hash, workers, progress) -> list[tuple[str, str]
     return skipped
 
 
-def _build_exact_clusters(by_hash, store, th) -> list[dict]:
+def _distinct_files(paths: list[str], store: FingerprintStore) -> list[str]:
+    """`paths` (one byte-identical hash group) with every path that is the SAME physical file as an
+    earlier one removed — and any stale match row between such a pair dropped. Groups are tiny (copies
+    of one file), so the pairwise stat()s are cheap."""
+    kept: list[str] = []
+    for p in sorted(paths):
+        twin = next((k for k in kept if same_physical_file(k, p)), None)
+        if twin is None:
+            kept.append(p)
+        elif store.has_match(twin, p):
+            store.delete_match(twin, p)
+    return kept
+
+
+def _build_exact_clusters(by_hash, store, th, hashed=()) -> list[dict]:
     """Rebuild the clusters from byte-identical groups (same hash+size, >1 copy) and stamp each pair
     with the T0 CERTAIN verdict.
 
@@ -635,15 +665,28 @@ def _build_exact_clusters(by_hash, store, th) -> list[dict]:
 
     The PERSISTED table is then rebuilt from the GLOBAL `matches` graph (A5), not from this run's
     hash groups alone: replacing it with only `by_hash` wiped every cluster found by an earlier scan
-    of OTHER folders. Earlier groups reuse their stored ranking (no whisper/audio re-run); the
-    returned list still reports only this run's byte-identical groups."""
-    groups = [v for _, v in by_hash.items() if len(v) > 1]
-    reuse = _snapshot_clusters(store)                    # earlier results keep their KEEP/rank_reason
+    of OTHER folders. Earlier groups reuse their stored ranking (no whisper/audio re-run), and so does
+    a group of this run whose membership is unchanged and none of whose files was re-hashed (`hashed`)
+    — re-running Fast over an unchanged folder keeps a manual '★ Set as master'. The returned list
+    still reports only this run's byte-identical groups.
+
+    Paths that are the SAME physical file (two mounts of one share, a hard link) count once: grouping
+    them would offer to delete the only copy. A stale T0 row between them is dropped."""
+    snapshot = _snapshot_clusters(store)
+    reuse = dict(snapshot)                               # earlier results keep their KEEP/rank_reason
+    hashed = set(hashed)
+    groups = [g for g in (_distinct_files(v, store) for v in by_hash.values()) if len(g) > 1]
     clusters_out = []
     for members in groups:
         cid = _stable_cluster_id(members)                # stable, content-derived: no cross-rebuild fusion
-        ranked = rank_cluster(members, store, th)        # identical copies: arbitrary keep, ok
-        reuse[frozenset(members)] = (ranked["keep"], ranked["evidence"])   # rebuild won't re-rank it
+        key = frozenset(members)
+        if key in snapshot and not (key & hashed):       # unchanged group -> keep its (maybe manual) KEEP
+            keep, reasons = snapshot[key]
+            ranked = {"keep": keep, "discard": [m for m in members if m != keep],
+                      "evidence": reasons, "audio_warning": False}
+        else:
+            ranked = rank_cluster(members, store, th)    # identical copies: arbitrary keep, ok
+            reuse[key] = (ranked["keep"], ranked["evidence"])   # rebuild won't re-rank it
         hub = ranked["keep"] or members[0]
         for m in members:
             if m != hub and not store.has_match(hub, m):
@@ -667,7 +710,7 @@ def exact_scan(targets, store: FingerprintStore, th: Thresholds, workers: int = 
         paths, excluded = filter_by_height(paths, max_height, workers)
     by_hash, todo = _partition_by_hash(paths, store)
     skipped = _hash_exact(todo, store, by_hash, workers, progress)
-    clusters_out = _build_exact_clusters(by_hash, store, th)
+    clusters_out = _build_exact_clusters(by_hash, store, th, hashed=todo)
     return {"clusters": clusters_out, "review_queue": [], "editions": [],
             "skipped": skipped, "excluded_by_height": excluded}
 

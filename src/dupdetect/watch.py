@@ -18,6 +18,7 @@ routine the user should be nagged to run.
 from __future__ import annotations
 
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from dupdetect.pipeline.fullscan import (
     _apply_name_grouping,
     _pass2,
     _rebuild_clusters,
+    _reuse_untouched,
     _snapshot_clusters,
     collect_videos,
 )
@@ -170,8 +172,12 @@ def _drain_deleted(deleted, store: FingerprintStore) -> int:
             break
         if os.path.exists(p):                      # recreated / moved back -> not a deletion
             continue
-        if store.forget_file(p):                   # True only if a stored row actually matched
-            removed += 1
+        try:
+            if store.forget_file(p):               # True only if a stored row actually matched
+                removed += 1
+        except Exception:
+            deleted.appendleft(p)                  # DB failed (dead handle): keep the event for the next
+            raise                                  # cycle (after _run_cycle's reconnect), don't lose it
     return removed
 
 
@@ -342,9 +348,12 @@ def ingest_new(ctx: WatchContext, tuning: WatchTuning, *, scheduler: _IngestSche
     wo, wv = store.all_window_vecs()
     index = CoarseIndex(dim=gv.shape[1] if gv.size else th.raw["embeddings"]["dim"])
     index.build(ap, gv, window_owners=wo, window_vecs=wv)
+    prior = _snapshot_clusters(store)              # untouched groups keep their KEEP (incl. a manual ★)
     _pass2(done, store, index, th, False)
     _apply_name_grouping(store, th)
-    clusters = _rebuild_clusters(store, th)
+    # Re-rank ONLY groups touching a just-ingested file: re-ranking the whole library on every dropped
+    # file was O(all clusters) of metadata/coverage work AND reset every manual ★ to the automatic KEEP.
+    clusters = _rebuild_clusters(store, th, reuse=_reuse_untouched(prior, done))
     res.dup_clusters = _affected_dup_clusters(done, clusters)
     if on_duplicate and res.dup_clusters:
         on_duplicate(res.dup_clusters)
@@ -433,6 +442,14 @@ def _run_cycle(ctx: WatchContext, tuning: WatchTuning, *, busy: bool, deleted, f
             ctx.embedder.free_cache()                  # an idle 24/7 watcher stops squatting the GPU
         return res
     except Exception as e:                             # noqa: BLE001 a cycle error must not stop the watcher
+        if isinstance(e, sqlite3.Error):
+            # The loop never dies, so a DEAD connection (PC slept, NAS dropped the session — measured on
+            # the GUI's handle) would fail every cycle forever. Reopen it; the next cycle retries.
+            try:
+                ctx.store.reconnect()
+                print(f"[watch] database error ({e}) — connection reopened", flush=True)
+            except Exception as re_err:                # noqa: BLE001 — keep looping; retried next cycle
+                print(f"[watch] database error ({e}); reconnect failed ({re_err})", flush=True)
         return CycleResult(errors=[("<cycle>", str(e))])
 
 

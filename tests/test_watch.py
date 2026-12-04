@@ -49,6 +49,34 @@ def _ctx(targets, store, th, embedder=None) -> watch.WatchContext:
     return watch.WatchContext(str(targets), store, embedder or _DummyEmbedder(), th)
 
 
+def test_ingest_reuses_ranking_of_untouched_clusters(tmp_path, monkeypatch):
+    """A watcher ingest must NOT re-rank every cluster in the library (O(all clusters) per dropped file)
+    nor reset a manual '★ Set as master': groups that don't contain a just-ingested file are rebuilt
+    from the persisted ranking; only groups touching the new file re-rank."""
+    th = load_thresholds()
+    s = FingerprintStore(tmp_path / "w.sqlite")
+    s.save_cluster(7, "/a.mkv", is_keep=False); s.save_cluster(7, "/b.mkv", is_keep=True)  # manual ★ on b
+    s.save_cluster(9, "/c.mkv", is_keep=True); s.save_cluster(9, "/new.mkv", is_keep=False)
+    seen: dict = {}
+
+    def spy(store, th, reuse=None, progress=False):
+        seen["reuse"] = reuse
+        return []
+    monkeypatch.setattr(watch, "analyze_file", lambda *a, **k: None)
+    monkeypatch.setattr(watch, "_pass2", lambda *a, **k: ([], []))
+    monkeypatch.setattr(watch, "_apply_name_grouping", lambda *a, **k: None)
+    monkeypatch.setattr(watch, "_rebuild_clusters", spy)
+
+    class _Sched:
+        def next_chunk(self, *a, **k):
+            return ["/new.mkv"]
+    watch.ingest_new(_ctx(tmp_path, s, th), watch.WatchTuning(), scheduler=_Sched())
+    reuse = seen["reuse"]
+    assert reuse[frozenset({"/a.mkv", "/b.mkv"})][0] == "/b.mkv"   # untouched -> manual ★ kept
+    assert frozenset({"/c.mkv", "/new.mkv"}) not in reuse          # touches the new file -> re-rank
+    s.close()
+
+
 def test_pending_files_new_changed_skips_fresh_and_midcopy(tmp_path):
     th = load_thresholds()
     fv = feature_version(_DummyEmbedder(), False,
@@ -365,6 +393,55 @@ def test_watch_loop_no_full_sweep_during_scan(tmp_path, monkeypatch):
     watch.watch_loop(_ctx(tmp_path, s, th), tuning=watch.WatchTuning(interval=10), deleted=deque(),
                      sleep=lambda _t: None, stop=lambda: next(stops))
     assert fulls == [False, False, True]               # no sweep during the scan; startup sweep when free
+    s.close()
+
+
+def test_watch_loop_reopens_a_dead_db_connection(tmp_path, monkeypatch):
+    """The watcher holds ONE connection for days; after the PC sleeps a DB on a NAS can leave it dead.
+    Its loop swallows cycle errors (never dies), so without a reconnect it failed EVERY cycle forever,
+    silently. A database error now reopens the connection and the next cycle works."""
+    import sqlite3
+
+    th = load_thresholds(); s = FingerprintStore(tmp_path / "w.sqlite")
+    ctx = watch.WatchContext(str(tmp_path), s, _DummyEmbedder(), th)
+    monkeypatch.setattr(watch, "scan_in_progress", lambda: False)
+    reconnects = []
+    real = s.reconnect
+    monkeypatch.setattr(s, "reconnect", lambda: (reconnects.append(1), real()))
+    calls = iter([sqlite3.OperationalError("disk I/O error"), None])
+
+    def _removals(*a, **k):
+        err = next(calls)
+        if err:
+            raise err
+        return watch.CycleResult(removed=1)
+    monkeypatch.setattr(watch, "reconcile_removals", _removals)
+    monkeypatch.setattr(watch, "ingest_new", lambda *a, **k: watch.CycleResult())
+    seen = []
+    stops = iter([False, False, True])
+    watch.watch_loop(ctx, tuning=watch.WatchTuning(interval=10), on_cycle=seen.append,
+                     sleep=lambda _t: None, stop=lambda: next(stops))
+    assert reconnects == [1]                             # only after the database error
+    assert seen[0].errors and seen[1].removed == 1       # failed once, then healed
+    s.close()
+
+
+def test_drain_deleted_keeps_the_event_when_the_db_write_fails(tmp_path, monkeypatch):
+    """A deletion event popped from the queue was LOST if forgetting it failed (dead DB handle): the
+    ghost stayed listed until the backstop sweep, many cycles later. It goes back to the queue."""
+    import sqlite3
+    from collections import deque
+
+    s = FingerprintStore(tmp_path / "d.sqlite")
+    gone = str(tmp_path / "gone.mp4")
+    q = deque([gone])
+
+    def _dead(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(s, "forget_file", _dead)
+    with pytest.raises(sqlite3.OperationalError):
+        watch._drain_deleted(q, s)
+    assert list(q) == [gone]                             # retried next cycle, after the reconnect
     s.close()
 
 

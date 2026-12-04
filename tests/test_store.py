@@ -151,6 +151,18 @@ def test_relocate_path_follows_a_moved_file(store):
     assert "/old.mkv" not in store.all_paths()
 
 
+def test_relocate_path_keeps_feedback_vetoes_canonical(store):
+    """A 'not a duplicate' veto must survive a relocate. Renaming one endpoint in place can flip the
+    pair's order (a_path > b_path) -> vetoed_pairs() no longer matched canonical_pair() and the user's
+    split group silently re-fused on the next rebuild."""
+    from dupdetect.store.store import canonical_pair
+    store.save_feedback("/m/a.mkv", "/m/b.mkv", "different")
+    store.relocate_path("/m/a.mkv", "/z/a.mkv")           # new name sorts AFTER /m/b.mkv
+    assert canonical_pair("/z/a.mkv", "/m/b.mkv") in store.vetoed_pairs()
+    rows = store.conn.execute("SELECT a_path, b_path FROM feedback").fetchall()
+    assert [(r["a_path"], r["b_path"]) for r in rows] == [("/m/b.mkv", "/z/a.mkv")]
+
+
 def test_delete_match_and_matched_pairs(store):
     """delete_match drops ONE pair (canonicalized, order-independent); matched_pairs is the small set of
     pairs that currently have a row (preloaded by the scan's delete-on-DIFFERENT guard)."""

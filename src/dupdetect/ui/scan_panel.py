@@ -437,13 +437,12 @@ class ScanPanel(QGroupBox):
     def _show_log(self, title: str, code: int | None = None):
         """Shows captured output from the last run (the panel has no visible console):
         highlights skipped files/warnings and puts the full log in 'Show details' + a file."""
-        import os
-        import tempfile
+        from dupdetect import applog
         full = "\n".join(self._log) or "(no output)"
-        logpath = os.path.join(tempfile.gettempdir(), "dupdetect_scan.log")
+        logpath = applog.log_dir() / "scan-last.log"     # persistent data dir (was %TEMP%), next to app.log
         try:
-            with open(logpath, "w", encoding="utf-8") as f:
-                f.write(full)
+            logpath.parent.mkdir(parents=True, exist_ok=True)
+            logpath.write_text(full, encoding="utf-8")
         except OSError:
             logpath = "(could not write the log)"
         # highlight actionable items: skipped (corrupt) files and warnings

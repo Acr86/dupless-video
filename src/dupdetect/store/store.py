@@ -33,21 +33,38 @@ class FingerprintStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.emb_dir = Path(emb_dir) if emb_dir else self.db_path.parent / "embeddings"
         self.emb_dir.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout=30000")    # retry instead of erroring on a lock
-        # WAL: readers don't block the writer and vice versa -> the UI can refresh and the watcher
-        # can read while a scan writes, instead of starving (rollback-journal made the scan stall
-        # until the watcher was stopped). Persistent per-DB; set on the rw handle (workers inherit).
-        if init_schema:
-            try:
-                self.conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.OperationalError:
-                pass                                       # e.g. DB on a network FS that rejects WAL
+        self._init_schema_on_open = init_schema
+        self.conn = self._connect()
         # `init_schema=False`: read-only worker handles (Pass-2 parallel) skip schema writes
         # -> concurrent openers don't contend on the DB.
         if init_schema:
             self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")         # retry instead of erroring on a lock
+        # WAL: readers don't block the writer and vice versa -> the UI can refresh and the watcher
+        # can read while a scan writes, instead of starving (rollback-journal made the scan stall
+        # until the watcher was stopped). Persistent per-DB; set on the rw handle (workers inherit).
+        if self._init_schema_on_open:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass                                       # e.g. DB on a network FS that rejects WAL
+        return conn
+
+    def reconnect(self) -> None:
+        """Replaces the connection with a FRESH one to the same DB. A long-lived handle to a DB on an
+        SMB share can die under the app (the PC sleeps and the NAS drops the session, a NAS reboot):
+        every write then fails at once while a NEW connection to the same file works — measured on the
+        user's NAS DB after an overnight sleep. Same pragmas; no schema work. Call on the thread that
+        owns the store (SQLite connections are per-thread)."""
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass                                           # the dead handle may not close cleanly
+        self.conn = self._connect()
 
     def _init_schema(self) -> None:
         with open(SCHEMA, encoding="utf-8") as f:
@@ -583,6 +600,11 @@ class FingerprintStore:
         c.execute("UPDATE OR REPLACE quality_overrides SET path=? WHERE path=?", (new, old))
         c.execute("UPDATE OR REPLACE feedback SET a_path=? WHERE a_path=?", (new, old))
         c.execute("UPDATE OR REPLACE feedback SET b_path=? WHERE b_path=?", (new, old))
+        # Renaming one endpoint can flip the pair's order: restore canonical a_path <= b_path, else
+        # vetoed_pairs() stops matching canonical_pair() and a 'not a duplicate' veto silently lapses.
+        # (SQLite reads both right-hand sides from the OLD row, so this is a true swap.)
+        c.execute("UPDATE OR REPLACE feedback SET a_path=b_path, b_path=a_path "
+                  "WHERE (a_path=? OR b_path=?) AND a_path > b_path", (new, new))
         c.commit()
 
     def delete_match(self, a: str, b: str, commit: bool = True) -> None:

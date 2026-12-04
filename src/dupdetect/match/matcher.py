@@ -12,7 +12,8 @@ import contextlib
 import hashlib
 import os
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import asdict, replace
 
 import numpy as np
 
@@ -27,6 +28,19 @@ from dupdetect.match.tree import decide_tree
 from dupdetect.models import AlignResult, Record, Result, Verdict
 from dupdetect.store import FingerprintStore
 from dupdetect.store.store import canonical_pair
+from dupdetect.util import same_physical_file
+
+# A pair Pass-2 could NOT decide (a record/.npy failed to load, or its worker raised): no verdict ->
+# neither persisted, nor stale-deleted, nor written to the incremental ledger -> retried next scan.
+_UNVERIFIED = "unverified"
+
+
+def _same_file(ra: Record, rb: Record) -> bool:
+    """Is this pair ONE physical file seen through two paths (two mounts of a share, a hard link)?
+    Only byte-identical pairs (hash+size, the T0 identity) can be, so the stat()s are paid only for
+    them — not for the millions of ordinary candidate pairs (each stat is a round trip on a NAS)."""
+    return (ra.content_hash == rb.content_hash and ra.size == rb.size
+            and same_physical_file(ra.path, rb.path))
 
 
 def candidate_paths(rec: Record, store: FingerprintStore, index: CoarseIndex,
@@ -149,6 +163,12 @@ def match(rec: Record, store: FingerprintStore, index: CoarseIndex,
 
     C2: `seen` can be shared across calls (full-scan) to avoid re-aligning the
     same unordered pair twice. None => local set (watcher: single query).
+
+    Each pair is aligned and decided in CANONICAL order (a <= b), exactly like the parallel worker:
+    the alignment's directional fields (offset, ad_dir, superset_dir) are then relative to the stored
+    a_path, and the verdict can't depend on which file was the query (§0). Each Result still names
+    the OTHER file in `candidate_path`. A pair that RE-DECIDES to DIFFERENT drops any stale row it had
+    (the parallel path's delete-on-DIFFERENT), so a small scan / the watcher self-cleans too.
     """
     cache = cache or EmbeddingCache(store)
     results: list[Result] = []
@@ -163,19 +183,25 @@ def match(rec: Record, store: FingerprintStore, index: CoarseIndex,
         other = store.load(cand_path, with_embeddings=False)
         if other is None:
             continue
+        x, y = (rec, other) if rec.path == pair[0] else (other, rec)
 
-        # LAZY AUDIO (perf, §1): video + scenes run first — both are CHEAP (embeddings are the
-        # resident cache / page-cached .npy, scene cuts are in the DB; no disk read). The audio
-        # fingerprint is the single most expensive step (decodes the whole audio off disk), so it is
-        # extracted ON-DEMAND only when the video is strong enough that audio can change the verdict
-        # (the T1/T2 zone: video.score >= theta_v AND coverage >= min_coverage). Outside that zone no
-        # tier consults audio (the audio-only T4b branch was removed), so an empty AlignResult yields
-        # the IDENTICAL verdict — see decide_tree T4b. Unique films never pay for the fingerprint.
-        v = _align_video_pair(rec, other, cache, th)
-        s = align_scenes(rec.scene_cuts, other.scene_cuts, theta=th.theta_s)
-        a = _audio_if_video_warrants(rec, other, v, store, th)
-
-        res = decide_tree(rec, other, a, v, s, th)
+        if _same_file(x, y):                           # one file, two paths: never its own duplicate
+            res = Result(candidate_path=cand_path, verdict=Verdict.DIFFERENT, confidence=0.0,
+                         reason="same physical file under two paths")
+        else:
+            # LAZY AUDIO (perf, §1): video + scenes run first — both are CHEAP (embeddings are the
+            # resident cache / page-cached .npy, scene cuts are in the DB; no disk read). The audio
+            # fingerprint is the single most expensive step (decodes the whole audio off disk), so it
+            # is extracted ON-DEMAND only when the video is strong enough that audio can change the
+            # verdict (the T1/T2 zone: video.score >= theta_v AND coverage >= min_coverage). Outside
+            # that zone no tier consults audio (the audio-only T4b branch was removed), so an empty
+            # AlignResult yields the IDENTICAL verdict — see decide_tree T4b.
+            v = _align_video_pair(x, y, cache, th)
+            s = align_scenes(x.scene_cuts, y.scene_cuts, theta=th.theta_s)
+            a = _audio_if_video_warrants(x, y, v, store, th)
+            res = replace(decide_tree(x, y, a, v, s, th), candidate_path=cand_path)
+        if res.verdict == Verdict.DIFFERENT and store.has_match(*pair):
+            store.delete_match(*pair)                  # re-decided DIFFERENT -> drop the stale row
         results.append(res)
 
     results.sort(key=lambda r: r.confidence, reverse=True)
@@ -286,7 +312,9 @@ def _pass2_pair(pair: tuple[str, str]):
     ra = _load_safe(store, a_path)
     rb = _load_safe(store, b_path)
     if ra is None or rb is None:
-        return None
+        return _UNVERIFIED                         # couldn't load -> no verdict (NOT a DIFFERENT)
+    if _same_file(ra, rb):
+        return None                                # one file under two paths: never its own duplicate
     # Pure numpy: align_video/resample run on numpy embeddings -> workers never import torch
     # (faster process spawn). The banded DP is numpy/CPU anyway.
     cdict = {}
@@ -328,7 +356,7 @@ def _enumerate_pairs(paths, store: FingerprintStore, index: CoarseIndex, th: Thr
 def match_pairs_parallel(paths, store: FingerprintStore, index: CoarseIndex,
                          th: Thresholds, workers: int, progress: bool = False,
                          evaluated: set | None = None, changed: set | None = None,
-                         fingerprint: str | None = None):
+                         fingerprint: str | None = None, persistable=None):
     """Parallel Pass-2: enumerate unique candidate pairs, then align+decide each across a process
     pool. A GENERATOR — YIELDS each non-DIFFERENT row (the `_pass2_pair` tuple) AS its pair finishes,
     so the caller persists incrementally (a cancel/crash keeps what's done) instead of waiting for
@@ -353,8 +381,12 @@ def match_pairs_parallel(paths, store: FingerprintStore, index: CoarseIndex,
     INCREMENTAL (§1): `evaluated` = pair-hashes already aligned in a PRIOR scan under the SAME
     `fingerprint` (feature_version + θ). Such a pair is SKIPPED — its result is already persisted (a
     row in `matches`, or a DIFFERENT that needs none) — UNLESS an endpoint is in `changed` (re-analyzed
-    this run, so its content moved and the pair must re-align). Every pair actually aligned is recorded
-    back, so the NEXT run skips it. A re-run with nothing changed aligns ZERO pairs (just enumeration)."""
+    this run, so its content moved and the pair must re-align). Every pair actually DECIDED is recorded
+    back, so the NEXT run skips it. A re-run with nothing changed aligns ZERO pairs (just enumeration).
+    NOT recorded (and neither yielded nor stale-deleted), so the next scan retries them: an UNVERIFIED
+    pair (unloadable record / worker error) and one the caller can't persist — `persistable(a, b)`
+    False, e.g. an endpoint briefly gone while a NAS reconnects. Ledgering those lost the duplicate
+    edge for good: the pair looked 'already evaluated' once the file was back."""
     pair_list = _enumerate_pairs(paths, store, index, th,
                                  evaluated or set(), changed or set(), progress)
     if not pair_list:
@@ -372,7 +404,9 @@ def match_pairs_parallel(paths, store: FingerprintStore, index: CoarseIndex,
             max_workers=workers, initializer=_pass2_init,
             initargs=(str(store.db_path), th)) as pool:
         for pr, row in _drain_pairs_bounded(pool, pair_list, workers, progress):
-            aligned.append(_pair_hash(pr))             # record EVERY aligned pair (match OR different)
+            if row == _UNVERIFIED or (persistable is not None and not persistable(*pr)):
+                continue                               # no usable verdict -> retry next scan
+            aligned.append(_pair_hash(pr))             # record every DECIDED pair (match OR different)
             if row is not None:
                 yield row
             elif canonical_pair(pr[0], pr[1]) in existing:   # DIFFERENT now, but had a row -> drop it
@@ -397,17 +431,33 @@ def _drain_pairs_bounded(pool, pair_list, workers: int, progress: bool):
     BOUNDED submission: a dense library yields MILLIONS of pairs; submitting them all at once builds
     millions of Futures (GBs of RAM). Keep only ~4*workers in flight and refill one slot per completion
     -> memory O(workers), the pool never starves. wait(FIRST_COMPLETED) advances the bar on EVERY finish
-    (any order), so one slow giant pair can't stall it (§2). Completion order is idempotent per pair (§0)."""
+    (any order), so one slow giant pair can't stall it (§2). Completion order is idempotent per pair (§0).
+
+    §2 SKIP-AND-REPORT: a pair whose worker raises (a truncated .npy -> ValueError, an OOM-killed
+    worker -> BrokenProcessPool) comes back as `_UNVERIFIED` instead of aborting the whole scan; it is
+    not ledgered, so the next scan retries it. A broken pool stops accepting work: the pairs never
+    submitted are simply not yielded (also retried next scan). Both are counted and reported."""
     from concurrent.futures import FIRST_COMPLETED, wait
 
     from tqdm import tqdm
     it = iter(pair_list)
     inflight: dict = {}                                # future -> pair
+    state = {"broken": False, "failed": 0, "unsent": 0}
+
+    def _submit(pr) -> None:
+        try:
+            inflight[pool.submit(_pass2_pair, pr)] = pr
+        except BrokenProcessPool:                      # a worker died: the pool takes no more work
+            state["broken"] = True
+            state["unsent"] += 1
+
     for _ in range(max(1, workers) * 4):               # prime the window
+        if state["broken"]:
+            break
         pr = next(it, None)
         if pr is None:
             break
-        inflight[pool.submit(_pass2_pair, pr)] = pr
+        _submit(pr)
     bar = tqdm(total=len(pair_list), desc="Pass 2 (align pairs)", unit="pair",
                disable=not progress, dynamic_ncols=True)
     try:
@@ -416,9 +466,21 @@ def _drain_pairs_bounded(pool, pair_list, workers: int, progress: bool):
             for fut in done:
                 pr = inflight.pop(fut)
                 bar.update(1)
-                yield pr, fut.result()
-                nxt = next(it, None)                   # refill one slot per completion
+                try:
+                    row = fut.result()
+                except Exception as e:                 # noqa: BLE001 — §2: skip the pair, keep the scan
+                    state["failed"] += 1
+                    if state["failed"] <= 5:
+                        tqdm.write(f"Pass 2: skipped a pair that failed to compare ({e!r}): "
+                                   f"{pr[0]} | {pr[1]}")
+                    row = _UNVERIFIED
+                yield pr, row
+                nxt = None if state["broken"] else next(it, None)   # refill one slot per completion
                 if nxt is not None:
-                    inflight[pool.submit(_pass2_pair, nxt)] = nxt
+                    _submit(nxt)
     finally:
         bar.close()
+        unsent = state["unsent"] + (sum(1 for _ in it) if state["broken"] else 0)
+        if state["failed"] or unsent:
+            tqdm.write(f"Pass 2: {state['failed'] + unsent} pair(s) could not be compared and were "
+                       "skipped — they will be retried on the next scan.")

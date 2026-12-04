@@ -142,6 +142,123 @@ def test_drain_pairs_bounded_consumes_all_and_filters_none(monkeypatch):
     assert set(rows) == {(f"a{i}", f"b{i}") for i in range(10)}   # 10 real, 2 "skip" -> None
 
 
+def test_drain_pairs_bounded_survives_a_failing_pair(monkeypatch):
+    """§2 skip-and-report: one pair whose worker raises (a truncated .npy -> ValueError) must NOT abort
+    the whole Pass-2. It comes back as UNVERIFIED (no verdict) and every other pair still completes."""
+    from concurrent.futures import Future
+
+    class _FakePool:
+        def submit(self, fn, arg):
+            f = Future()
+            try:
+                f.set_result(fn(arg))
+            except Exception as e:                        # noqa: BLE001 — mirror a real pool
+                f.set_exception(e)
+            return f
+
+    def _worker(pr):
+        if pr[0] == "bad":
+            raise ValueError("cannot reshape array (truncated .npy)")
+        return ("row", pr)
+    monkeypatch.setattr(matcher, "_pass2_pair", _worker)
+    pairs = [("bad", "x")] + [(f"a{i}", f"b{i}") for i in range(5)]
+    out = dict(matcher._drain_pairs_bounded(_FakePool(), pairs, workers=1, progress=False))
+    assert out[("bad", "x")] == matcher._UNVERIFIED
+    assert all(out[(f"a{i}", f"b{i}")] == ("row", (f"a{i}", f"b{i}")) for i in range(5))
+
+
+def test_parallel_pass2_ledgers_only_decided_and_persistable_pairs(tmp_path, monkeypatch):
+    """The incremental ledger must hold only pairs that were really DECIDED and persisted. An
+    UNVERIFIED pair (records unloadable / worker error) and a pair the caller can't persist (an endpoint
+    briefly gone, e.g. the NAS dropped) are neither ledgered nor stale-deleted -> the next scan retries
+    them instead of losing the duplicate edge forever. A real DIFFERENT still drops its stale row."""
+    store = FingerprintStore(tmp_path / "l.sqlite")
+    for a, b in (("/a", "/b"), ("/c", "/d")):
+        store.save_match(a, b, "CERTAIN", 0.99, "T1")
+    canned = [(("/a", "/b"), matcher._UNVERIFIED),        # unverified: keep row, don't ledger
+              (("/c", "/d"), None),                         # DIFFERENT: drop stale row, ledger
+              (("/e", "/f"), ("/e", "/f", "CERTAIN")),      # endpoint gone: don't yield / ledger
+              (("/g", "/h"), ("/g", "/h", "CERTAIN"))]      # normal match: yield + ledger
+
+    class _NoPool:
+        def __init__(self, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr(matcher, "ProcessPoolExecutor", _NoPool)
+    monkeypatch.setattr(matcher, "_enumerate_pairs", lambda *a, **k: [pr for pr, _ in canned])
+    monkeypatch.setattr(matcher, "_drain_pairs_bounded", lambda *a, **k: iter(canned))
+    rows = list(matcher.match_pairs_parallel(
+        [], store, None, load_thresholds(), workers=1, fingerprint="fp",
+        persistable=lambda a, b: "/f" not in (a, b)))
+    assert rows == [("/g", "/h", "CERTAIN")]
+    assert store.has_match("/a", "/b")                    # unverified -> row kept
+    assert not store.has_match("/c", "/d")                # decided DIFFERENT -> stale row dropped
+    ledger = store.evaluated_pairs_load("fp")
+    assert ledger == {matcher._pair_hash(("/c", "/d")), matcher._pair_hash(("/g", "/h"))}
+    store.close()
+
+
+def test_match_aligns_in_canonical_order(env, monkeypatch):
+    """§0 determinism + correct directional fields: match(B) must align B vs A as (A, B) — the same
+    order the parallel worker and save_match use. Aligning in (src, candidate) order stored ad_dir /
+    superset_dir against the WRONG file once save_match swapped the paths (KEEP went to the ad copy)."""
+    store, th, cache = env
+    calls: list = []
+    real = matcher.align_video
+
+    def spy(ea, eb, **k):
+        calls.append((int(ea[0]), int(eb[0])))
+        return real(ea, eb, **k)
+    monkeypatch.setattr(matcher, "align_video", spy)
+    b = store.load("/B.mkv", with_embeddings=False)
+    res = matcher.match(b, store, index=None, th=th, cache=cache)
+    assert calls and all(x < y for x, y in calls)         # always (canonical a, canonical b)
+    assert [r.candidate_path for r in res] == ["/A.mkv"]  # the caller still gets the OTHER file
+    assert res[0].video.offset == 45.0                    # canonical-relative (a=/A, b=/B)
+
+
+def test_match_deletes_stale_row_when_pair_redecides_different(env):
+    """Sequential Pass-2 (watcher, small scans) must self-clean like the parallel path: a pair that now
+    decides DIFFERENT drops its old duplicate row, else it keeps fusing a cluster forever."""
+    store, th, cache = env
+    store.save_match("/A.mkv", "/C.mkv", "CERTAIN", 0.99, "T1 (stale, pre-threshold-change)")
+    a = store.load("/A.mkv", with_embeddings=False)
+    matcher.match(a, store, index=None, th=th, cache=cache)
+    assert not store.has_match("/A.mkv", "/C.mkv")
+    assert store.has_match("/A.mkv", "/B.mkv") is False   # match() itself doesn't persist matches
+
+
+def _hardlinked(tmp_path):
+    """One physical file under two paths (like one NAS file via M:\\ and \\\\nas\\share)."""
+    import os
+    p1 = tmp_path / "one.mkv"; p1.write_bytes(b"same bytes")
+    p2 = tmp_path / "two.mkv"
+    try:
+        os.link(p1, p2)
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links not supported here")
+    return str(p1), str(p2)
+
+
+def test_same_physical_file_is_never_a_duplicate_of_itself(tmp_path, monkeypatch):
+    """One file reachable through two paths has identical hash+size, so T0 called it CERTAIN and the
+    UI offered to delete 'the copy' — the ONLY copy. Both Pass-2 paths must decide DIFFERENT (and drop
+    any stale T0 row) when the two paths are the same physical file."""
+    p1, p2 = _hardlinked(tmp_path)
+    store = FingerprintStore(tmp_path / "s.sqlite")
+    for p in (p1, p2):
+        store.save(_donor_rec(p), feature_version=FV)
+    store.save_match(p1, p2, "CERTAIN", 1.0, "T0 (stale)")
+    th = load_thresholds()
+    monkeypatch.setattr(matcher, "candidate_paths", lambda rec, s, i, t: {p2} if rec.path == p1 else {p1})
+    rec = store.load(p1, with_embeddings=False)
+    assert matcher.match(rec, store, index=None, th=th, cache=_FakeCache()) == []
+    assert not store.has_match(p1, p2)
+    monkeypatch.setattr(matcher, "_PW", {"store": store, "th": th})
+    assert matcher._pass2_pair(tuple(sorted((p1, p2)))) is None     # parallel worker: DIFFERENT
+    store.close()
+
+
 def test_shared_seen_prevents_double_evaluation(env):
     """C2: with a shared `seen` set, pair (A,B) is evaluated in match(A) and NOT
     re-evaluated in match(B). Without sharing, match(B) would return A."""
@@ -473,6 +590,42 @@ def test_analyze_file_relocates_moved_donor(tmp_path, monkeypatch):
     assert store.load(str(moved), with_embeddings=True) is not None    # the record followed the move
     assert store.load("/gone/orig.mkv") is None                        # no orphan -> no self-duplicate
     assert store.has_match("/gone/orig.mkv", "/other.mkv") is False    # edge dropped -> Pass-2 re-derives
+    store.close()
+
+
+def test_donor_gone_is_fail_safe_for_offline_volumes(tmp_path):
+    """A donor on an UNREACHABLE volume (unplugged drive, NAS down) is NOT 'moved': relocating would
+    take over a real duplicate's record. Same fail-safe guard as prune_missing_files. A donor deleted
+    from an ONLINE volume, or written in the OTHER OS's path form (the M:\\ <-> /share re-mount, not
+    probeable here), is gone -> relocate."""
+    import os
+
+    from dupdetect.pipeline import analyze
+    missing = str(tmp_path / "gone.mkv")
+    assert analyze._donor_gone(missing) is True                          # online volume, really gone
+    assert analyze._donor_gone(missing, exists=lambda p: False) is False # whole volume offline -> keep
+    foreign = "/share/lib/x.mkv" if os.name == "nt" else "M:\\lib\\x.mkv"
+    assert analyze._donor_gone(foreign) is True
+
+
+def test_record_from_donor_relocates_same_physical_file(tmp_path):
+    """The donor's path still exists but is the SAME physical file as the new path (two mounts of one
+    share): it's not a second copy, so ONE record must follow the path being scanned — cloning would
+    make T0 call the file a duplicate of itself."""
+    from dupdetect.pipeline import analyze
+    p1, p2 = _hardlinked(tmp_path)
+    store = FingerprintStore(tmp_path / "r.sqlite")
+    th = load_thresholds()
+    fv = _fv(th)
+    donor = _donor_rec(p1)
+    store.save(donor, feature_version=fv)
+    cpu = analyze.CpuFeatures(
+        path=p2, mtime=2.0, size=donor.size, probe=donor.probe, content_hash=donor.content_hash,
+        audio_fp=np.empty(0, np.uint32), scene_cuts=np.empty(0, np.float32), lang_detected=None,
+        cam_score_partial=0.0, audio_coverage=None)
+    assert analyze.record_from_donor(cpu, store, fv) is not None
+    assert store.load(p1) is None                                       # one record, no self-dup
+    assert store.load(p2) is not None
     store.close()
 
 

@@ -1,5 +1,5 @@
-"""UI actions: open in VLC and delete files (to the system Trash; PERMANENT on a Windows network
-drive, which has no Recycle Bin — the UI confirms that explicitly).
+"""UI actions: open in VLC and delete files (to the system Trash; PERMANENT where Windows bypasses
+the Recycle Bin — network/removable drive, bin disabled, file too big — the UI confirms that).
 Logic separated from Qt to keep it testable. KEEP never reaches here (filtered by the model)."""
 from __future__ import annotations
 
@@ -132,12 +132,69 @@ def is_network_path(path: str) -> bool:
     return False
 
 
+_DRIVE_REMOVABLE = 2                                    # GetDriveTypeW: USB stick / SD card
+
+
+def _recycle_bin_capacity(root: str) -> int | None:
+    """Max bytes the Recycle Bin of drive `root` ('C:\\') accepts: 0 if the bin is DISABLED there
+    (NukeOnDelete), None if unknown. Windows deletes a file LARGER than this permanently and silently
+    (measured: C: ~48 GB, L: ~2 TB here). Read from the per-volume Explorer settings
+    (HKCU\\...\\BitBucket\\Volume\\{GUID}: MaxCapacity in MB). Never raises."""
+    try:
+        import ctypes
+        import winreg
+        buf = ctypes.create_unicode_buffer(64)
+        if not ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(root, buf, len(buf)):
+            return None
+        guid = buf.value[buf.value.index("{"):buf.value.index("}") + 1]
+        key = rf"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            if winreg.QueryValueEx(k, "NukeOnDelete")[0]:
+                return 0
+            return int(winreg.QueryValueEx(k, "MaxCapacity")[0]) * (1 << 20)
+    except (OSError, ValueError, ImportError, AttributeError):
+        return None
+
+
+def permanent_delete_reason(path: str, size: int) -> str | None:
+    """Why deleting `path` would bypass the Recycle Bin — PERMANENT and silent with send2trash — or None
+    when it goes to the Recycle Bin (restorable). Windows has no Recycle Bin on a network drive or a
+    REMOVABLE drive (USB stick / SD card), none on a drive where it is disabled, and permanently deletes
+    a file larger than the drive's Recycle Bin. Detected from the OS, never from the path's look. Unknown
+    -> None (no claim). Non-Windows -> None (the XDG/macOS Trash handles other mounts)."""
+    if is_network_path(path):
+        return "network drive"
+    if sys.platform != "win32":
+        return None
+    p = path.replace("/", "\\")
+    if p.startswith("\\\\?\\"):
+        p = p[4:]
+    if len(p) < 2 or p[1] != ":":
+        return None
+    root = p[0] + ":\\"
+    try:
+        if _drive_type(root) == _DRIVE_REMOVABLE:
+            return "removable drive"
+    except Exception:                                   # noqa: BLE001 — no kernel32: no claim
+        return None
+    cap = _recycle_bin_capacity(root)
+    if cap == 0:
+        return "Recycle Bin disabled on this drive"
+    if cap is not None and int(size or 0) > cap:
+        return f"larger than this drive's Recycle Bin ({cap / (1 << 30):.0f} GB max)"
+    return None
+
+
 @dataclass
 class DeleteResult:
     deleted: list[str]
     errors: list[tuple[str, str]]                       # (path, message)
     freed_bytes: int
     already_gone: list[str] = field(default_factory=list)   # listed, but already gone from disk
+    # Gone from disk (in `deleted` / `already_gone`) but the index update failed even after a fresh
+    # connection: (path, error). The row lingers until the disk reconcile (prune_missing_files) heals it.
+    unrecorded: list[tuple[str, str]] = field(default_factory=list)
+    cleanup_error: str | None = None                    # prune_singleton_clusters failed (reported)
 
 
 def _really_gone(path: str, exists) -> bool:
@@ -149,45 +206,82 @@ def _really_gone(path: str, exists) -> bool:
 def delete_files(store: FingerprintStore, files: list[tuple[str, int]], *,
                  exists=os.path.exists) -> DeleteResult:
     """Sends `files` = [(path, size)] to the system Trash (Recycle Bin on Windows, XDG Trash on
-    Linux, Trash on macOS) via send2trash. On a local drive that is recoverable; on a Windows NETWORK
-    drive there is no Recycle Bin and the shell deletes PERMANENTLY — the UI confirms that explicitly
-    (`is_network_path`) and the audit row says 'permanent', never 'trash'. After each: audits it
+    Linux, Trash on macOS) via send2trash. Usually recoverable; but where Windows bypasses the Recycle
+    Bin (network/removable drive, bin disabled, file larger than the bin) the shell deletes PERMANENTLY
+    — the UI confirms that explicitly (`permanent_delete_reason`) and the audit row says 'permanent',
+    never 'trash'. After each: audits it
     (`record_deletion`) and REMOVES it from the index (`forget_file`: row + matches + cluster + .npy)
     so no ghost lingers. Must NEVER receive a KEEP (the model blocks it).
 
     A file already gone from an online volume is forgotten as `already_gone` (no error, no audit: we
     didn't delete it). A send2trash error after which the file is gone counts as deleted — otherwise
     its row stayed and every retry failed with "[Errno 2] ... '\\\\?\\M:\\...'" (send2trash's
-    long-path form). `exists` is injectable for the offline-volume guard in tests."""
+    long-path form). `exists` is injectable for the offline-volume guard in tests.
+
+    Once the bytes are gone the file IS deleted, whatever happens to the index: a failed index update
+    goes to `unrecorded`, never `errors` (it used to be an error that kept the row, so the UI redrew
+    74 permanently deleted files as if nothing had happened). The update is retried once on a fresh
+    connection (`store.reconnect`) — the dead-handle-after-sleep case on an SMB-hosted DB."""
     from send2trash import send2trash
 
-    deleted: list[str] = []
-    errors: list[tuple[str, str]] = []
-    gone_before: list[str] = []
-    freed = 0
+    res = DeleteResult(deleted=[], errors=[], freed_bytes=0)
     for path, size in files:
         if not exists(path) and _really_gone(path, exists):
-            store.forget_file(path)
-            gone_before.append(path)
-            continue
-        try:
-            send2trash(os.path.normpath(path))
-        except Exception as e:                          # noqa: BLE001
-            if not _really_gone(path, exists):          # still there, or the volume is offline
-                errors.append((path, str(e)))
-                continue
-        try:
-            store.record_deletion(path, "permanent" if is_network_path(path) else "trash", size)
-            store.forget_file(path)
-            deleted.append(path)
-            freed += int(size or 0)
-        except Exception as e:                          # noqa: BLE001
-            errors.append((path, str(e)))
-    if deleted or gone_before:
+            res.already_gone.append(path)
+            err = _update_index(store, lambda p=path: _forget(store, p))
+        else:
+            err = _delete_one(store, path, size, res, send2trash, exists)
+        if err:
+            res.unrecorded.append((path, err))
+    if res.deleted or res.already_gone:
         # A cluster left with 1 file is no longer a duplicate group: prune it so
         # it does not appear in the list (the remaining keep is intact in `files` and on disk).
-        store.prune_singleton_clusters()
-    return DeleteResult(deleted=deleted, errors=errors, freed_bytes=freed, already_gone=gone_before)
+        res.cleanup_error = _update_index(store, store.prune_singleton_clusters)
+    return res
+
+
+def _delete_one(store: FingerprintStore, path: str, size: int, res: DeleteResult,
+                send2trash, exists) -> str | None:
+    """Deletes one present file into `res` (deleted/freed, or errors if it is still there). Returns the
+    index-update error to report as `unrecorded`, else None."""
+    dest = "permanent" if permanent_delete_reason(path, size) else "trash"   # decided BEFORE deleting
+    try:
+        send2trash(os.path.normpath(path))
+    except Exception as e:                              # noqa: BLE001
+        if not _really_gone(path, exists):              # still there, or the volume is offline
+            res.errors.append((path, str(e)))
+            return None
+    res.deleted.append(path)                            # the bytes are gone: deleted, whatever follows
+    res.freed_bytes += int(size or 0)
+    # Two writes, each retried on its own: retrying them as a pair would duplicate a committed audit row.
+    err = _update_index(store, lambda: store.record_deletion(path, dest, size))
+    return _update_index(store, lambda: _forget(store, path)) or err
+
+
+def _forget(store: FingerprintStore, path: str) -> None:
+    """A deleted file leaves the WHOLE index: its record/matches/cluster (forget_file) and its Problems
+    row (the corrupt / index-to-rebuild tabs delete through here too) — one commit, idempotent."""
+    store.forget_file(path, commit=False)
+    store.clear_problem(path)                           # commits both
+
+
+def _update_index(store: FingerprintStore, write) -> str | None:
+    """Runs an index write; on a database error reopens the connection ONCE and retries. Returns None on
+    success, else the error text (reported by the caller — a delete must never raise out of the UI)."""
+    import sqlite3
+    try:
+        write()
+        return None
+    except sqlite3.Error:
+        pass
+    except Exception as e:                              # noqa: BLE001 — not a dead handle: no retry
+        return str(e)
+    try:
+        store.reconnect()
+        write()
+        return None
+    except Exception as e:                              # noqa: BLE001
+        return str(e)
 
 
 def apply_thresholds(theta_v: float, theta_a: float, config_path: str | None = None,

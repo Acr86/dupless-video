@@ -11,6 +11,20 @@ import subprocess
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
+def same_physical_file(a: str, b: str) -> bool:
+    """True if two DIFFERENT paths are the SAME file on disk — e.g. one NAS file reached through a
+    mapped drive (M:\\x) and its UNC path (\\\\nas\\share\\x), or a hard link. Byte-identical by
+    construction, so T0 would call it a duplicate of itself and offer to delete the only copy.
+    Detected from the OS file identity (st_dev, st_ino) — measured stable across M:\\ vs UNC on SMB.
+    Fail-safe: an unstattable path or a filesystem reporting st_ino == 0 (no identity) -> False
+    (treated as distinct, the pre-existing behaviour)."""
+    try:
+        sa, sb = os.stat(a), os.stat(b)
+    except OSError:
+        return False
+    return bool(sa.st_ino) and (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
 def fmt_duration(seconds: float) -> str:
     """Human duration as `H:MM:SS`, rolling over to `Dd HH:MM:SS` past 24h. For elapsed / uptime /
     ETA clocks: a 90-minute run must read `1:30:00` (not `90:00`), and a multi-day one `2d 03:15:42`."""
